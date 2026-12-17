@@ -41,6 +41,13 @@ class GroupStore:
         reject_qnx_session({"summary": json.loads(row[0])})
 
     @staticmethod
+    def _require_session_any(db, session_id):
+        """Existence check only; session notes are format-agnostic."""
+        row = db.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if row is None:
+            raise KeyError(session_id)
+
+    @staticmethod
     def _read_group(db, session_id, group_id):
         row = db.execute("SELECT config FROM process_groups WHERE session=? AND id=?",
                          (session_id, group_id)).fetchone()
@@ -167,6 +174,23 @@ class GroupStore:
             db.execute("""INSERT INTO report_settings(session,config) VALUES (?,?)
                 ON CONFLICT(session) DO UPDATE SET config=excluded.config""", (session_id, encoded))
             return json.loads(encoded)
+
+    def session_note(self, session_id):
+        with self.connect() as db:
+            self._require_session_any(db, session_id)
+            row = db.execute("SELECT note FROM session_notes WHERE session=?",
+                             (session_id,)).fetchone()
+            return row[0] if row else ""
+
+    def save_session_note(self, session_id, note):
+        import time
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            self._require_session_any(db, session_id)
+            db.execute("""INSERT INTO session_notes(session,note,updated_at) VALUES (?,?,?)
+                ON CONFLICT(session) DO UPDATE SET note=excluded.note,updated_at=excluded.updated_at""",
+                       (session_id, note, int(time.time() * 1000)))
+            return note
 
     def group_resources(self, session_id, group_id):
         """Independent member P samples, not strict complete-group cycle totals."""

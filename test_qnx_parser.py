@@ -509,7 +509,7 @@ class QnxIsolationTests(unittest.TestCase):
                 response = client.get(prefix + "/report", params={"style": style})
                 self.assertEqual(response.status_code, 200, response.text[:200])
                 self.assertIn("QNX 独立性能报告", response.text)
-                self.assertEqual(REPORT_CSP + "; sandbox allow-scripts", response.headers["content-security-policy"])
+                self.assertEqual(REPORT_CSP + "; sandbox allow-scripts allow-modals", response.headers["content-security-policy"])
                 from html import escape
                 self.assertIn(escape(REPORT_CSP, quote=True), response.text)
 

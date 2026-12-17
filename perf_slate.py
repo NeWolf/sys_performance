@@ -343,7 +343,11 @@ def _check_process(table):
 
 
 def validate_template(blocks, required_names=()):
-    """Confirm the template still has the sections and columns we write into."""
+    """Confirm the template still has the sections and columns we write into.
+
+    required_names is accepted for backward compatibility but no longer
+    enforced: the template itself defines which process rows to fill.
+    """
     validate_tree(blocks)
     found = _headings(blocks)
     total = _heading_index(found, 1, H_TOTAL)
@@ -371,9 +375,6 @@ def validate_template(blocks, required_names=()):
         data_rows.append(index)
     if not names:
         raise SlateError("「各个进程占用」表未找到任何进程行。")
-    missing = [n for n in required_names if n not in names]
-    if missing:
-        raise SlateError("模板缺少进程行：" + "、".join(missing[:5]))
     return Layout(blocks, overall_table, process_table, conclusion_table,
                   names, data_rows)
 

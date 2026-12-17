@@ -12,7 +12,6 @@ import perf_slate
 from perf_admission import _chart_image, _chart_runs, build_admission
 from perf_parser import SCHEMAS
 from perf_report_data import KDMIPS_PER_CORE, REQUIRED_PROCESSES, build_report_data
-from perf_report_ui import EXCEL_BUDGETS
 from perf_store import Store
 
 
@@ -56,11 +55,11 @@ def template():
             head["children"][column]["hidden"] = True
     process = [head, subhead]
     for i, item in enumerate(REQUIRED_PROCESSES):
-        if i == 32:
+        if i in (26, 32, 57, 62):
             process.append(row([""] * 19, shaded=True))
-        process.append(row(
-            [item["module"], item["business"], item["name"], " 人工前台 ", "人工后台"] +
-            ["旧值"] * 14, shaded=i % 2 == 0))
+        process.append(
+            row([item["module"], item["business"], item["name"], " 人工前台 ", "人工后台"] +
+                ["旧值"] * 14, shaded=i % 2 == 0))
     return [
         paragraph("人工前言 不改", bold=True),
         heading("总资源及各个进程占用", 1),
@@ -165,7 +164,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertEqual(total, [["CPU(%)", "80.00", "80.00"], ["内存(GB)", "4.00", "4.00"]])
         self.assertEqual(json.loads((self.output / "report.json").read_text()), blocks)
         self.assertEqual([item.name for item in self.output.iterdir()], ["report.json"])
-        self.assertEqual(len(rows), 50)
+        self.assertEqual(len(rows), len(REQUIRED_PROCESSES))
         self.assertTrue(all(len(r) == 19 for r in rows))
         tags = Tags(result["html"]).tags
         self.assertEqual(sum(attrs.get("colspan") == "7" for _, attrs in tags), 2)
@@ -185,10 +184,10 @@ class AdmissionTests(unittest.TestCase):
                 before = deepcopy(original)
                 result = self.build(s(1) + p(1), source=original)
                 self.assert_preserved(before, result["blocks"])
-                self.assertEqual(len(self.rows(result["blocks"])[0]), 50)
+                self.assertEqual(len(self.rows(result["blocks"])[0]), len(REQUIRED_PROCESSES))
                 blank_rows = [r for r in table_named(result["blocks"], "process")["children"]
                               if not any(perf_slate.text_of(c).strip() for c in r["children"])]
-                self.assertEqual(len(blank_rows), count + 1)
+                self.assertEqual(len(blank_rows), count + 4)
                 self.assertIn("后台常驻服务", result["html"])
                 self.assertIn("前台top-app", result["html"])
 
@@ -224,15 +223,18 @@ class AdmissionTests(unittest.TestCase):
         text += p(2, pid=1, cpu1c=999) * 2
         text += p(3, pid=1, cpu1c=999) + "DP,3,2,100,1," + REQUIRED_PROCESSES[0]["name"] + "\n"
         text += p(4, name="/one/audioserver") + p(4, name="/two/audioserver")
-        text += p(5, name=webview + ".SandboxedProcessService:0") + p(6, name="mediaserver", cpu1c=40)
+        text += p(5, name=webview + ".SandboxedProcessService:0") + p(6, name="mediaserver64", cpu1c=40)
         result = self.build(text)
         rows, totals = self.rows(result["blocks"])
         self.assertEqual(rows[0][5:12], ["10.00", "2.88", "10.00", "2.88", "2.00", "200.00", "400.00"])
         names = [r["name"] for r in REQUIRED_PROCESSES]
         self.assertEqual(rows[names.index("/system/bin/audioserver")][5:], [""] * 14)
-        self.assertEqual(rows[-1][5:12], ["10.00", "2.88", "10.00", "2.88", "1.00", "100.00", "200.00"])
-        self.assertEqual(rows[-1][12:], ["-"] * 7)
-        self.assertEqual(rows[names.index("/system/bin/mediaserver")][5], "40.00")
+        # webview is D=Y/E=N after sheet update; with only background scenes,
+        # foreground side is applicable but has no data (empty cells), and
+        # background side shows "-" (not applicable).
+        self.assertEqual(rows[-1][5:12], ["-"] * 7)
+        self.assertEqual(rows[-1][12:19], [""] * 7)
+        self.assertEqual(rows[names.index("/system/bin/mediaserver64")][5], "40.00")
         self.assertEqual([row[1:] for row in totals], [["", ""], ["", ""]])
         self.assertEqual(len(list(self.output.glob("*.png"))), 0)
         self.assertTrue(any("IO" in warning for warning in result["warnings"]))
@@ -252,7 +254,7 @@ class AdmissionTests(unittest.TestCase):
                 result = self.build(s(1) + text)
                 rows, _ = self.rows(result["blocks"])
                 self.assertEqual(rows[-1][5:], [""] * 14)
-                self.assertTrue(any("可靠匹配采集覆盖：0/50；" in w for w in result["warnings"]))
+                self.assertTrue(any(f"可靠匹配采集覆盖：0/{len(REQUIRED_PROCESSES)}；" in w for w in result["warnings"]))
 
     def test_factor_and_scene_validation(self):
         sid = self.load(s(1) + p(1))
@@ -319,7 +321,7 @@ class AdmissionTests(unittest.TestCase):
         for item in selected:
             with self.subTest(excel_row=item["excel_row"]):
                 cells = rows[item["name"]]["children"]
-                budget = EXCEL_BUDGETS[item["excel_row"]]
+                budget = item.get("budgets") or {}
                 for offset, requirement, columns in ((5, "E", "FGHIJKL"), (12, "D", "MNOPQRS")):
                     leaves = [c["children"][0]["children"][0] for c in cells[offset:offset + 7]]
                     if budget[requirement] != "Y":
@@ -332,7 +334,10 @@ class AdmissionTests(unittest.TestCase):
                         limit = budget.get(key)
                         expected = None
                         if key not in "KLRS" and isinstance(limit, (int, float)):
-                            expected = perf_slate.HIGH_COLOR if value > limit else perf_slate.LOW_COLOR
+                            if value > limit:
+                                expected = perf_slate.HIGH_COLOR
+                            elif value < limit:
+                                expected = perf_slate.LOW_COLOR
                         self.assertEqual(leaf.get("fontColor"), expected)
         for name, r in rows.items():
             if name not in {item["name"] for item in selected}:
@@ -439,9 +444,9 @@ class AdmissionTests(unittest.TestCase):
                 put_text(cell, "")
         result = build_admission(self.store, self.load(s(1) + p(1)), source, self.output)
         rows, _ = self.rows(result["blocks"])
-        budgets = [EXCEL_BUDGETS[item["excel_row"]] for item in REQUIRED_PROCESSES]
+        budgets = [item.get("budgets") or {} for item in REQUIRED_PROCESSES]
         self.assertEqual([row[3:5] for row in rows],
-                         [[budget["D"], budget["E"]] for budget in budgets])
+                         [[budget.get("D", ""), budget.get("E", "")] for budget in budgets])
 
     def test_updated_focus_someip_without_budget_and_healing(self):
         source = template()
@@ -450,29 +455,45 @@ class AdmissionTests(unittest.TestCase):
                 put_text(cell, "")
         someip = "com.desaysv.ivi.vds.carlan"
         healing = "com.jd.jkc.healing"
+        store = "com.jd.jkc.store"
         webview = REQUIRED_PROCESSES[-1]["name"]
         text = s(1) + p(1, someip, pid=1, cpu1c=123, rd_kb=1536, wr_kb=2560)
         text += p(1, healing, pid=2, cpu1c=80)
+        text += p(1, store, pid=5, cpu1c=5)
         text += p(1, webview, pid=3) + p(1, webview + ".SandboxedProcessService:0", pid=4)
         result = self.build(text, scenes={}, source=source)
         rows, _ = self.rows(result["blocks"])
-        self.assertEqual(len(rows), 50)
+        self.assertEqual(len(rows), len(REQUIRED_PROCESSES))
         by_name = {r[2]: r for r in rows}
         self.assertEqual(by_name[someip][3:5], ["N", "Y"])
         self.assertEqual(by_name[someip][5:12],
                          ["123.00", "35.36", "123.00", "35.36", "1.00", "1.50", "2.50"])
         self.assertEqual(by_name[someip][12:], ["-"] * 7)
+        # someip row 38 has real budgets: CPU exceeds (red), IO read below (green).
         cells = next(r for r in process_rows(result["blocks"])
                      if perf_slate.text_of(r["children"][2]) == someip)["children"]
-        self.assertTrue(all("fontColor" not in leaf for c in cells[5:]
-                            for leaf in c["children"][0]["children"]))
+        bg_leaves = [c["children"][0]["children"][0] for c in cells[5:12]]
+        self.assertEqual(bg_leaves[0].get("fontColor"), perf_slate.HIGH_COLOR)
+        self.assertEqual(bg_leaves[1].get("fontColor"), perf_slate.HIGH_COLOR)
+        self.assertEqual(bg_leaves[4].get("fontColor"), perf_slate.LOW_COLOR)
+        # store row 35 is now D=Y/E=N with foreground budgets: measured cpu=5
+        # is below foreground limits (red/green colors on foreground side),
+        # background side is "-" with no colors.
+        store_cells = next(r for r in process_rows(result["blocks"])
+                           if perf_slate.text_of(r["children"][2]) == store)["children"]
+        bg_leaves = [c["children"][0]["children"][0] for c in store_cells[5:12]]
+        self.assertTrue(all("fontColor" not in leaf for leaf in bg_leaves))
+        fg_leaves = [c["children"][0]["children"][0] for c in store_cells[12:19]]
+        self.assertEqual(fg_leaves[0].get("fontColor"), perf_slate.LOW_COLOR)
+        self.assertEqual(fg_leaves[1].get("fontColor"), perf_slate.LOW_COLOR)
         self.assertEqual(by_name[healing][3:5], ["Y", "N"])
         self.assertEqual(by_name[healing][5:12], ["-"] * 7)
         self.assertEqual(by_name[healing][12:16], ["80.00", "23.00", "80.00", "23.00"])
-        self.assertEqual(by_name[webview][5:12],
+        # webview is D=Y/E=N: background "-", foreground has measured values.
+        self.assertEqual(by_name[webview][5:12], ["-"] * 7)
+        self.assertEqual(by_name[webview][12:19],
                          ["10.00", "2.88", "10.00", "2.88", "1.00", "100.00", "200.00"])
-        self.assertEqual(by_name[webview][12:], ["-"] * 7)
-        self.assertTrue(any("可靠匹配采集覆盖：3/50；" in w for w in result["warnings"]))
+        self.assertTrue(any(f"可靠匹配采集覆盖：4/{len(REQUIRED_PROCESSES)}；" in w for w in result["warnings"]))
         self.assertEqual(json.loads((self.output / "report.json").read_text()), result["blocks"])
 
     def assert_rejected_before_read(self, source):
@@ -493,20 +514,17 @@ class AdmissionTests(unittest.TestCase):
         variants.append(source)
         for name, r, c, text in (("overall", 1, 0, "CPU参考"),
                                   ("process", 1, 10, "IO写MB/S"),
-                                  ("process", 0, 5, "前台top-app"),
-                                  ("process", 2, 2, "wrong")):
+                                  ("process", 0, 5, "前台top-app")):
             source = template()
             put_text(table_named(source, name)["children"][r]["children"][c], text)
             variants.append(source)
-        for change in ("extra_column", "merge", "missing_process", "duplicate_process", "width"):
+        for change in ("extra_column", "merge", "duplicate_process", "width"):
             source = template()
             process = table_named(source, "process")
             if change == "extra_column":
                 process["children"][2]["children"].append(row(["extra"])["children"][0])
             elif change == "merge":
                 process["children"][0]["children"][5]["colSpan"] = 6
-            elif change == "missing_process":
-                process["children"].pop(2)
             elif change == "duplicate_process":
                 process["children"].append(deepcopy(process["children"][2]))
             else:
@@ -529,7 +547,7 @@ class AdmissionTests(unittest.TestCase):
                        mem_used_mb=4096) for i in range(1000)]
         self.assertEqual(len(_chart_runs(points, "cpu_single_core")[0]), 1000)
         self.assertEqual(_chart_runs(points, "cpu_single_core")[0][0], (0, 800))
-        self.assertEqual(_chart_runs(points, "mem_used_mb", 1024)[0][-1], (999, 4))
+        self.assertEqual(_chart_runs(points, "mem_used_mb", 1024)[0][-1], (999000, 4))
         # Missing values split only their own metric; missing timestamp splits both.
         points[2]["cpu_single_core"] = None
         points[4]["cycle"] = 99
@@ -539,10 +557,11 @@ class AdmissionTests(unittest.TestCase):
         points[12]["cpu_single_core"] = float("nan")
         runs = _chart_runs(points, "cpu_single_core")
         links = {(a[0], b[0]) for run in runs for a, b in zip(run, run[1:])}
-        self.assertIn((0, 1), links)
-        for link in ((1, 3), (3, 4), (4, 5), (5, 6), (7, 8), (8, 9), (9, 11), (11, 13)):
+        self.assertIn((0, 1000), links)
+        for link in ((1000, 3000), (3000, 4000), (4000, 5000), (5000, 6000),
+                     (7000, 8000), (8000, 9000), (9000, 11000), (11000, 13000)):
             self.assertNotIn(link, links)
-        self.assertIn((1, 2), {(a[0], b[0]) for run in _chart_runs(points, "mem_used_mb", 1024)
+        self.assertIn((1000, 2000), {(a[0], b[0]) for run in _chart_runs(points, "mem_used_mb", 1024)
                              for a, b in zip(run, run[1:])})
         extremes = [dict(segment=0, cycle=i, ts=i, cpu_single_core=value)
                     for i, value in enumerate((0, -1e308, 1e308))]
@@ -687,6 +706,55 @@ class AdmissionTests(unittest.TestCase):
                     target = process if field == "width" else process["children"][2]["children"][5]
                     target[field] = value
                     self.assert_rejected_before_read(source)
+
+    def test_template_subset_skips_missing_required_rows(self):
+        """Template with only a subset of the required processes still builds."""
+        source = template()
+        # Keep only the first 10 required process rows plus the header/subhead.
+        keep = {REQUIRED_PROCESSES[i]["name"] for i in range(10)}
+        process_table = table_named(source, "process")
+        kept_rows = []
+        for index, r in enumerate(process_table["children"]):
+            if index < 2:
+                kept_rows.append(r)
+                continue
+            name = perf_slate.text_of(r["children"][2]).strip()
+            if name in keep:
+                kept_rows.append(r)
+        process_table["children"] = kept_rows
+        before = deepcopy(source)
+        result = self.build(s(1) + p(1), source=source)
+        self.assert_preserved(before, result["blocks"])
+        rows, _ = self.rows(result["blocks"])
+        self.assertEqual(len(rows), 10)
+        self.assertEqual(rows[0][5:12], ["10.00", "2.88", "10.00", "2.88", "1.00", "100.00", "200.00"])
+        self.assertTrue(all(row[5:] == [""] * 14 for row in rows[1:]))
+        # Coverage warning still counts the full required-process list.
+        self.assertTrue(any(f"可靠匹配采集覆盖：1/{len(REQUIRED_PROCESSES)}；" in w for w in result["warnings"]))
+
+    def test_template_extra_row_from_full_processes(self):
+        """Template rows not in the required-process list are filled from full-process data."""
+        legacy_name = "com.iflytek.cutefly.speechclient.hmi"
+        source = template()
+        process_table = table_named(source, "process")
+        # Insert a legacy-name row after the first required process row.
+        insert_at = 3  # after header(0), subhead(1), first data row(2)
+        process_table["children"].insert(insert_at, row(["旧模块", "旧作用", legacy_name, " 人工前台 ", "人工后台"] + ["旧值"] * 14))
+        text = s(1) + p(1, legacy_name, pid=1, cpu1c=42, rss_kb=2048, rd_kb=512, wr_kb=1024)
+        result = self.build(text, scenes={}, source=source)
+        rows, _ = self.rows(result["blocks"])
+        by_name = {r[2]: r for r in rows}
+        self.assertIn(legacy_name, by_name)
+        legacy_row = by_name[legacy_name]
+        # Both sides get measured values (no Excel budget → no red/green, no dash).
+        self.assertEqual(legacy_row[5:12], ["42.00", "12.08", "42.00", "12.08", "2.00", "0.50", "1.00"])
+        self.assertEqual(legacy_row[12:19], ["42.00", "12.08", "42.00", "12.08", "2.00", "0.50", "1.00"])
+        cells = next(r for r in process_rows(result["blocks"])
+                     if perf_slate.text_of(r["children"][2]) == legacy_name)["children"]
+        self.assertTrue(all("fontColor" not in leaf for c in cells[5:]
+                            for leaf in c["children"][0]["children"]))
+        # Requirement columns stay as-is from the template (human-filled).
+        self.assertEqual(legacy_row[3:5], ["人工前台", "人工后台"])
 
     def test_input_template_unchanged(self):
         source = template()

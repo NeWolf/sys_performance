@@ -1,0 +1,23 @@
+# Temporary files
+.tmp_*
+*.pyc
+__pycache__/
+.pytest_cache/
+
+# Databases
+data/perf.db
+data/perf.db-shm
+data/perf.db-wal
+
+# OS files
+.DS_Store
+
+# Node
+node_modules/
+joyspace_assets/joyspace-kit/node_modules/
+
+# Release artifacts
+release/
+
+# Virtual environment
+venv/

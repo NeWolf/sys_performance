@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { formatBytes, formatTime, storageMutation, useResource } from './api'
-import type { Session, StorageCleanupResult, StorageDeleteResult, StorageReclaimResult, StorageUsage } from './api'
+import type { Session, StorageCleanupResult, StorageDeleteResult, StorageReclaimResult, StorageReimportResult, StorageTrimResult, StorageUsage } from './api'
 import { useEditGuard } from './Editing'
 import './Storage.css'
 
@@ -13,6 +13,7 @@ type Props = {
 type Sort = 'newest' | 'oldest' | 'largest' | 'smallest'
 
 export const storageDeleteWarning = '分析数据删除后不可撤销，并同步清理不再被其他会话引用的受管日志。仍被共享引用的日志、外部日志及未关联的历史日志不会误删。数据库文件不会立即缩小，需要另行执行“回收数据库空间”。'
+export const storageTrimWarning = '精简将删除所选会话的记录明细（数据库主要占用），保留会话本身、缓存与受管原始日志。之后需要从受管日志重导入才能再生成报告。数据库文件不会立即缩小，需另行执行“回收数据库空间”。仅支持有关联受管日志的非合并会话。'
 
 export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
   const guard = useEditGuard()
@@ -34,6 +35,7 @@ export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
     return (sort === 'largest' || sort === 'newest' ? -difference : difference) || a.id.localeCompare(b.id)
   })
   const chosen = rows.filter((row) => selected.has(row.id))
+  const trimmable = chosen.filter((row) => row.can_trim)
   const locked = guard.busy || usage.loading
   const refresh = () => setRevision((value) => value + 1)
 
@@ -56,6 +58,36 @@ export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
     })
   }
 
+  function trimSelected() {
+    if (!trimmable.length || trimmable.length > 1000 || locked || !guard.confirm() || !window.confirm(`确定精简所选 ${trimmable.length} 个会话的记录明细？\n\n${storageTrimWarning}`)) return
+    const ids = trimmable.map((row) => row.id)
+    void perform('正在精简所选会话的记录明细…', async (signal) => {
+      setWarnings([])
+      try {
+        const result = await storageMutation<StorageTrimResult>('/api/storage/trim', signal, ids)
+        if (signal.aborted) return
+        setWarnings(result.warnings)
+        onNotice(`已精简 ${result.trimmed_ids.length} 个会话，移除记录明细约 ${result.records_removed} 条。数据库空间需另行回收。`)
+      } finally {
+        if (!signal.aborted) refresh()
+      }
+    })
+  }
+
+  function reimportRow(id: string, name: string) {
+    if (locked || !guard.confirm() || !window.confirm(`确定从受管原始日志重导入“${name}”的记录明细？重导入期间请勿关闭页面或程序。`)) return
+    void perform(`正在重导入“${name}”的记录明细…`, async (signal) => {
+      setWarnings([])
+      try {
+        const result = await storageMutation<StorageReimportResult>('/api/storage/reimport', signal, undefined, id)
+        if (signal.aborted) return
+        onNotice(`已重导入 ${result.records} 条记录明细。`)
+      } finally {
+        if (!signal.aborted) refresh()
+      }
+    })
+  }
+
   function maintain(action: 'retry-cleanup' | 'reclaim') {
     const reclaim = action === 'reclaim'
     const message = reclaim
@@ -68,7 +100,12 @@ export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
         if (reclaim) {
           const result = await storageMutation<StorageReclaimResult>('/api/storage/reclaim', signal)
           if (signal.aborted) return
-          onNotice(`${result.skipped ? '无需回收，已跳过' : '数据库回收完成'}：${formatBytes(result.before_bytes)} → ${formatBytes(result.after_bytes)}，实际释放 ${formatBytes(result.reclaimed_bytes)}。`)
+          let notice = `${result.skipped ? '无需回收，已跳过' : '数据库回收完成'}：${formatBytes(result.before_bytes)} → ${formatBytes(result.after_bytes)}，实际释放 ${formatBytes(result.reclaimed_bytes)}。`
+          if (result.snapshots_purged != null) {
+            notice += `已清理 ${result.snapshots_purged} 个 APFS 本地快照以释放磁盘空间。`
+            if (result.snapshots_failed) notice += `${result.snapshots_failed} 个快照删除失败，可稍后手动执行 tmutil deletelocalsnapshots 清理。`
+          }
+          onNotice(notice)
         } else {
           const result = await storageMutation<StorageCleanupResult>('/api/storage/retry-cleanup', signal)
           if (signal.aborted) return
@@ -103,10 +140,10 @@ export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
         </div>
         <div className="storage-toolbar storage-selection">
           <div className="actions"><button disabled={locked || !rows.length} onClick={() => setSelected(new Set(rows.slice(0, 1000).map((row) => row.id)))}>{rows.length > 1000 ? '全选前 1000个' : '全选'}</button><button disabled={locked || !selected.size} onClick={() => setSelected(new Set())}>清空选择</button></div>
-          <button className="danger" disabled={locked || !chosen.length} onClick={deleteSelected}>删除所选（{chosen.length}）</button>
+          <div className="actions"><button disabled={locked || !trimmable.length} onClick={trimSelected}>精简所选（{trimmable.length}）</button><button className="danger" disabled={locked || !chosen.length} onClick={deleteSelected}>删除所选（{chosen.length}）</button></div>
         </div>
         <div className="table-scroll"><table className="storage-table">
-          <thead><tr><th scope="col">选择</th><th scope="col">会话 / 创建时间</th><th scope="col">数据库估算</th><th scope="col">日志</th><th scope="col">合计</th></tr></thead>
+          <thead><tr><th scope="col">选择</th><th scope="col">会话 / 创建时间</th><th scope="col">数据库估算</th><th scope="col">日志</th><th scope="col">合计</th><th scope="col">操作</th></tr></thead>
           <tbody>{rows.map((row) => {
             const session = metadata.get(row.id)
             return <tr key={row.id} className={selected.has(row.id) ? 'selected-row' : ''}>
@@ -115,14 +152,15 @@ export function Storage({ sessions, perform, onDeleted, onNotice }: Props) {
                 if (checked && chosen.length >= 1000) return
                 setSelected((previous) => { const next = new Set(previous); if (checked) next.add(row.id); else next.delete(row.id); return next })
               }} /></td>
-              <td className="storage-name"><strong>{session?.name ?? row.id}</strong><small>{timestamp(row.id) ? formatTime(timestamp(row.id)) : '创建时间暂不可用'}</small>{row.unmanaged_logs && <small className="storage-unmanaged">外部 / 历史未关联日志不自动清理</small>}</td>
+              <td className="storage-name"><strong>{session?.name ?? row.id}</strong><small>{timestamp(row.id) ? formatTime(timestamp(row.id)) : '创建时间暂不可用'}</small>{row.unmanaged_logs && <small className="storage-unmanaged">外部 / 历史未关联日志不自动清理</small>}{row.records_trimmed && <small className="storage-trimmed">已精简 · 需重导入后才能生成报告</small>}</td>
               <td>{row.estimated ? '≈ ' : ''}{formatBytes(row.database_bytes)}<small>含缓存 {formatBytes(row.cache_bytes)}</small></td>
               <td>{formatBytes(row.logs_bytes)}</td><td>{row.estimated ? '≈ ' : ''}{formatBytes(row.total_bytes)}</td>
+              <td className="storage-actions">{row.can_reimport ? <button disabled={locked} onClick={() => reimportRow(row.id, session?.name ?? row.id)}>重导入</button> : row.records_trimmed ? <small className="muted">日志缺失</small> : null}</td>
             </tr>
           })}</tbody>
         </table></div>
         {!rows.length && <p className="loading-state">暂无可管理的会话。</p>}
-        <div className="storage-note"><p>每次最多删除 1000 个会话，可按当前排序分批操作。会话数据库占用为估算，缓存已包含其中；共享日志可能出现在多个会话，所选合计不等于实际释放量。删除不会自动缩小数据库。</p><details><summary>统计方式与日志归属</summary><p>{data.estimate_method}</p>{data.unmanaged_logs && <p>存在无日志归属记录的会话，外部或未关联历史日志不会自动清理。</p>}</details></div>
+        <div className="storage-note"><p>每次最多删除或精简 1000 个会话，可按当前排序分批操作。会话数据库占用为估算，缓存已包含其中；共享日志可能出现在多个会话，所选合计不等于实际释放量。删除不会自动缩小数据库。精简仅移除记录明细，可从受管日志重导入恢复；合并会话与无受管日志的会话不支持精简。</p><details><summary>统计方式与日志归属</summary><p>{data.estimate_method}</p>{data.unmanaged_logs && <p>存在无日志归属记录的会话，外部或未关联历史日志不会自动清理。</p>}</details></div>
       </section>
       {data.warnings.length > 0 && <div className="banner warning" role="status"><strong>统计提示</strong><ul>{data.warnings.map((message, index) => <li key={index}>{message}</li>)}</ul></div>}
       <section className="panel storage-maintenance">

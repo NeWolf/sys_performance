@@ -28,6 +28,7 @@ from perf_groups import QnxIsolationError, reject_qnx_if_present
 from perf_adb import AdbController, AdbError
 from perf_report import REPORT_CSP, render_report
 from perf_report_compact import REPORT_CSP as COMPACT_REPORT_CSP
+from perf_report_ui import session_note_section
 from perf_store import Store, safe_filename
 from perf_storage import StorageBusy, StorageInsufficientSpace
 from urllib.parse import quote, urlencode
@@ -54,6 +55,10 @@ class StorageDeleteRequest(StorageConfirmation):
         if any(not sid.strip() or len(sid) > 128 for sid in self.session_ids):
             raise ValueError("会话 ID 必须是非空字符串，且最多 128 个字符")
         return self
+
+
+class StorageReimportRequest(StorageConfirmation):
+    session_id: str = Field(min_length=1, max_length=128)
 
 
 class SessionMergeRequest(BaseModel):
@@ -268,6 +273,11 @@ class ReportSettingsRequest(BaseModel):
     criteria: str = Field(default="", max_length=8000)
     conclusion: Literal["待评估", "准入", "有条件准入", "不准入"] = "待评估"
     conclusion_notes: str = Field(default="", max_length=8000)
+
+
+class SessionNoteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    note: str = Field(default="", max_length=4000)
 
 
 class AdmissionCreateRequest(BaseModel):
@@ -605,6 +615,10 @@ def create_app(database, port=8765, development=False, frontend=None):
         finally:
             import_lock.release()
 
+    @app.post("/api/adb/pull-and-delete")
+    def adb_pull_and_delete(body: AdbRequest):
+        return adb.pull_and_delete(body.serial)
+
     app.add_middleware(LocalBoundary, token=token, port=port, development=development)
 
     @app.exception_handler(QnxIsolationError)
@@ -784,6 +798,22 @@ def create_app(database, port=8765, development=False, frontend=None):
         require_storage_confirmation(body)
         return storage_operation(store.reclaim_space)
 
+    @app.post("/api/storage/trim")
+    def storage_trim(body: StorageDeleteRequest):
+        require_storage_confirmation(body)
+        try:
+            return storage_operation(store.trim_records, list(body.session_ids))
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/storage/reimport")
+    def storage_reimport(body: StorageReimportRequest):
+        require_storage_confirmation(body)
+        try:
+            return storage_operation(store.reimport_records, body.session_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.get("/api/sessions")
     def sessions():
         return store.sessions()
@@ -911,6 +941,14 @@ def create_app(database, port=8765, development=False, frontend=None):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.get("/api/sessions/{session_id}/note")
+    def get_session_note(session_id: str):
+        return {"note": store.session_note(session_id)}
+
+    @app.put("/api/sessions/{session_id}/note")
+    def save_session_note(session_id: str, body: SessionNoteRequest):
+        return {"note": store.save_session_note(session_id, body.note)}
+
     @app.get("/api/sessions/{session_id}/report")
     def report(session_id: str, style: Literal["default", "compact"] = "default",
                dates: Optional[list[str]] = Query(default=None)):
@@ -922,6 +960,8 @@ def create_app(database, port=8765, development=False, frontend=None):
             document = render_report(store, session_id, **options)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+        document = document.replace(
+            "</header>", "</header>" + session_note_section(store.session_note(session_id)), 1)
         session = store.session(session_id)
         filename = safe_filename(session["name"], fallback="report") + ".html"
         csp = COMPACT_REPORT_CSP if style == "compact" else REPORT_CSP
@@ -930,7 +970,7 @@ def create_app(database, port=8765, development=False, frontend=None):
             csp = QNX_REPORT_CSP
         return HTMLResponse(document, headers={
             "Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename, safe=""),
-            "Content-Security-Policy": csp + "; sandbox allow-scripts",
+            "Content-Security-Policy": csp + "; sandbox allow-scripts allow-modals",
         })
 
     @app.get("/api/{remaining:path}")

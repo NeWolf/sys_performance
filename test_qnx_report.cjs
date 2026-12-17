@@ -4,6 +4,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const echarts = require('./report_assets/vendor/echarts.min.js');
+// Protect the local upstream workaround when replacing the bundled chart engine.
+// Both renderers must initialize the delay before the first card mouseleave.
+const vendor = fs.readFileSync(require.resolve('./report_assets/vendor/echarts.min.js'), 'utf8');
+assert.equal(vendor.split('this._hideDelay=t.get("hideDelay")').length - 1, 2);
+assert(vendor.includes('s.el.on("mouseout",function(){s._inContent=!1,s._enterable&&s._show&&s.hideLater(s._hideDelay)})'));
 const script = fs.readFileSync(require.resolve('./report_assets/qnx_report.js'), 'utf8');
 const malicious = '<img src=x onerror=alert(1)>';
 const point = (ts, value, run = 1) => ({ts, value, run, source:malicious, line:2, qnx_relative_s:ts / 1000});
@@ -13,12 +18,13 @@ const item = {start:0, end:5000, max:50, module:'cpu', metric:'totalcpu', segmen
 function harness(data = item, useObserver = true, failInit = false, useSizeObserver = true) {
   const classes = new Set(), charts = [], frames = [], events = {};
   const button = {addEventListener:(_, fn) => { button.click = fn; }};
-  const node = {clientWidth:900, dataset:{data:'payload'}, parentElement:{
+  const node = {clientWidth:900, getBoundingClientRect:() => ({left:0,top:100,right:900}),
+    dataset:{data:'payload'}, parentElement:{
     classList:{add:name => classes.add(name), remove:name => classes.delete(name)},
     querySelector:() => button}};
   const h = {classes, charts, frames, events, button, node};
   const context = {
-    document:{querySelectorAll:() => [node], getElementById:() => ({textContent:JSON.stringify(data)}),
+    document:{documentElement:{clientWidth:900,clientHeight:420}, querySelectorAll:() => [node], getElementById:() => ({textContent:JSON.stringify(data)}),
       createElement:() => ({style:{}, children:[], append(child) { this.children.push(child); },
         set innerHTML(_) { throw Error('unsafe HTML'); }})},
     window:{addEventListener:(name, fn) => { events[name] = fn; }},
@@ -55,6 +61,12 @@ assert.equal(h.charts.length, 0, 'charts must load lazily');
 h.intersect(true);
 const chart = h.charts[0], option = chart.option;
 assert(h.classes.has('chart-ready'));
+assert.equal(option.tooltip.enterable, true);
+assert.equal(option.tooltip.hideDelay, 1000);
+assert.deepEqual(Array.from(option.tooltip.position([1, 1], [], null, null,
+  {viewSize:[900,420],contentSize:[560,390]})), [13,-82]);
+assert.deepEqual(Array.from(option.tooltip.position([800, 400], [], null, null,
+  {viewSize:[900,420],contentSize:[560,390]})), [228,-82]);
 assert.equal(option.series[0].connectNulls, false);
 assert.equal(option.series[0].smooth, false);
 const line = option.series[0].data;
@@ -165,6 +177,9 @@ console.log('QNX chart offline checks passed: data gaps, time, tooltip, zoom, li
     createElement:() => new ReportNode(),documentElement:{classList:{add(){}}}}};
   let source = fs.readFileSync(require.resolve('./report_assets/report.js'),'utf8');
   source = source.slice(0,source.indexOf('  function setupFocusTable'));
+  // The report is an async IIFE (compressed data path); the test harness only
+  // exercises synchronous helpers, so strip async/await for vm sync execution.
+  source = source.replace('(async () => {', '(() => {').replace('async function readReportData', 'function readReportData').replace(/\bawait /g, '');
   vm.runInNewContext(source + '\nwindow.api = {data,valid,fmt,scaleMetric,metric,exactStats,processLabel,el,draw,instances,lineSeries,fullTimeLabel,timeLabel,overlayStream,overlayTooltip};})();',context);
   const api = context.window.api, node = new ReportNode();
   const ts = new Date(2026,10,18,12,34,56,123).getTime();
@@ -176,6 +191,14 @@ console.log('QNX chart offline checks passed: data gaps, time, tooltip, zoom, li
   assert.equal(JSON.stringify(series),snapshot);
   assert.equal(series.flatMap(s=>s.data).length,3);
   assert.equal(opt.xAxis.type,'value');
+  assert.equal(opt.tooltip.enterable,true);
+  assert.equal(opt.tooltip.hideDelay,1000);
+  assert.deepEqual(Array.from(opt.tooltip.position([0,0],[],null,null,
+    {viewSize:[900,420],contentSize:[200,100]})),[12,12]);
+  assert.deepEqual(Array.from(opt.tooltip.position([800,400],[],null,null,
+    {viewSize:[900,420],contentSize:[200,100]})),[588,308]);
+  assert.deepEqual(Array.from(opt.tooltip.position([797,400],[],null,null,
+    {viewSize:[900,420],contentSize:[200,100]})),[588,308]); // Reachable from the right.
   assert.match(opt.xAxis.name,/真实时间.*周期等距/);
   for (const cycle of [41,42,43]) {
     assert.equal(opt.xAxis.axisLabel.formatter(cycle),'12:34:56');

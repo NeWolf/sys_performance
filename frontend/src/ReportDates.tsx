@@ -68,9 +68,9 @@ export function selectedSegments(data: ReportDateData | undefined, selected: str
   return [...merged.values()].sort((a, b) => a.segment - b.segment)
 }
 
-export function useReportDates(id: string | null, revision: number) {
+export function useReportDates(id: string | null) {
   const [retry, setRetry] = useState(0)
-  const scopeKey = JSON.stringify([id, revision, retry])
+  const scopeKey = JSON.stringify([id, retry])
   const [request, setRequest] = useState({ key: scopeKey, generation: 0 })
   if (request.key !== scopeKey) setRequest({ key: scopeKey, generation: request.generation + 1 })
   const resource = useResource<ReportDateData>(id ? `${sessionPath(id)}/report-dates` : null, request.generation)

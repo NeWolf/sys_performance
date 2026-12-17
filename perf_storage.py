@@ -9,8 +9,11 @@ import re
 import shutil
 import sqlite3
 import stat
+import subprocess
+import sys
 import threading
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -261,22 +264,86 @@ class StorageMixin:
         if any(not isinstance(sid, str) or not sid for sid in ids):
             raise ValueError("会话 ID 必须是非空字符串")
         deleted, missing = [], []
-        with self._storage_maintenance():
+        # One transaction per session: the WAL checkpoints between sessions.
+        # Normal connection slot — WAL mode lets concurrent readers proceed,
+        # and the API-level import_lock serializes storage mutations, so an
+        # exclusive maintenance lock is unnecessary (and would 409 whenever
+        # any read request is in flight).
+        for sid in ids:
             with self.connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                for sid in ids:
-                    exists = db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
-                    if exists is None:
-                        missing.append(sid)
-                        continue
-                    db.execute("UPDATE storage_assets SET state='pending' WHERE path IN "
-                               "(SELECT path FROM session_logs WHERE session=?)", (sid,))
-                    db.execute("DELETE FROM sessions WHERE id=?", (sid,))
-                    deleted.append(sid)
+                exists = db.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone()
+                if exists is None:
+                    missing.append(sid)
+                    continue
+                db.execute("UPDATE storage_assets SET state='pending' WHERE path IN "
+                           "(SELECT path FROM session_logs WHERE session=?)", (sid,))
+                db.execute("DELETE FROM sessions WHERE id=?", (sid,))
+                deleted.append(sid)
                 db.execute("UPDATE storage_assets SET state='active' WHERE EXISTS "
                            "(SELECT 1 FROM session_logs WHERE session_logs.path=storage_assets.path)")
-            result = self._cleanup_pending()
+        result = self._cleanup_pending()
         return dict(result, deleted_ids=deleted, missing_ids=missing)
+
+    def trim_records(self, session_ids):
+        """Delete record details while keeping the session, caches and log ownership.
+
+        Trimmed sessions can be restored by reimport_records() from their managed
+        archives. Each session is trimmed in its own transaction so the WAL stays
+        bounded on space-constrained disks.
+        """
+        if isinstance(session_ids, (str, bytes)):
+            raise ValueError("session_ids 必须是 ID 列表")
+        ids = list(dict.fromkeys(session_ids))
+        if any(not isinstance(sid, str) or not sid for sid in ids):
+            raise ValueError("会话 ID 必须是非空字符串")
+        trimmed, missing, warnings = [], [], []
+        records_removed = 0
+        for sid in ids:
+            # One transaction per session: the WAL checkpoints between sessions.
+            # Normal connection slot — WAL mode lets concurrent readers proceed,
+            # and the API-level import_lock serializes storage mutations, so an
+            # exclusive maintenance lock is unnecessary (and would 409 whenever
+            # any read request is in flight).
+            with self.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT summary FROM sessions WHERE id=?", (sid,)).fetchone()
+                if row is None:
+                    missing.append(sid)
+                    continue
+                summary = json.loads(row["summary"])
+                if summary.get("records_trimmed"):
+                    warnings.append(f"会话明细已精简，跳过：{sid}")
+                    continue
+                if "merge_origins" in summary:
+                    warnings.append(f"合并会话不支持精简（来源会话已独立保留明细）：{sid}")
+                    continue
+                links = [Path(r["path"]) for r in db.execute(
+                    "SELECT sl.path FROM session_logs sl JOIN storage_assets sa ON sa.path=sl.path "
+                    "WHERE sl.session=? AND sa.state='active'", (sid,))]
+                if not links:
+                    warnings.append(f"会话没有关联的受管原始日志，精简后无法重导入，已跳过：{sid}")
+                    continue
+                logs_present = True
+                for path in links:
+                    try:
+                        validated, _ = self._managed_path(path, missing_ok=True)
+                        if not validated.exists():
+                            logs_present = False
+                    except ValueError:
+                        logs_present = False
+                if not logs_present:
+                    warnings.append(f"会话关联的原始日志已缺失，精简后无法重导入，已跳过：{sid}")
+                    continue
+                removed = db.execute("DELETE FROM records WHERE session=?", (sid,)).rowcount
+                summary["records_trimmed"] = True
+                summary["records_trimmed_at"] = datetime.now(timezone.utc).isoformat()
+                db.execute("UPDATE sessions SET summary=? WHERE id=?",
+                           (json.dumps(summary, ensure_ascii=False), sid))
+                records_removed += removed
+                trimmed.append(sid)
+        return dict(trimmed_ids=trimmed, missing_ids=missing, warnings=warnings,
+                    records_removed=records_removed)
 
     def _database_sizes(self):
         def size(path):
@@ -338,8 +405,10 @@ class StorageMixin:
             for row in rows:
                 sid, raw = row['id'], row['summary']
                 summary = json.loads(raw)
-                count = sum(summary.get('counts', {}).values())
-                samples = db.execute(
+                trimmed = bool(summary.get('records_trimmed'))
+                # Trimmed sessions have no record details to sample; keep cache payloads.
+                count = 0 if trimmed else sum(summary.get('counts', {}).values())
+                samples = [] if trimmed else db.execute(
                     'SELECT length(CAST(data AS BLOB))+COALESCE(length(CAST(name AS BLOB)),0)'
                     '+COALESCE(length(CAST(source AS BLOB)),0) FROM records WHERE session=? LIMIT 128',
                     (sid,)).fetchall()
@@ -348,10 +417,15 @@ class StorageMixin:
                 estimate = int(max(count, len(samples)) * (average + 96 + 4 * len(sid.encode())))
                 estimate += caches.get(sid, 0) + len(raw.encode()) + 128
                 logs = sum(sizes[p] for p in self._root_paths(links.get(sid, [])))
+                has_logs = bool(links.get(sid))
+                merged = 'merge_origins' in summary
                 sessions.append(dict(id=sid, database_bytes=estimate, logs_bytes=logs,
                                      total_bytes=estimate + logs, estimated=True,
                                      cache_bytes=caches.get(sid, 0),
-                                     unmanaged_logs=not bool(links.get(sid))))
+                                     unmanaged_logs=not has_logs,
+                                     records_trimmed=trimmed,
+                                     can_trim=not trimmed and has_logs and logs > 0 and not merged,
+                                     can_reimport=trimmed and has_logs and logs > 0 and not merged))
             if any(s['unmanaged_logs'] for s in sessions):
                 warnings.append('部分会话没有日志归属记录；外部或历史未关联日志不会自动清理。')
             physical = self._database_sizes()
@@ -365,27 +439,106 @@ class StorageMixin:
                         estimated=True, warnings=warnings,
                         estimate_method='每会话最多128条记录抽样×summary计数，加索引估算和精确缓存载荷；共享日志不重复计入全局总量')
 
+    def _purge_apfs_snapshots(self):
+        """Best-effort purge of Time Machine local snapshots on macOS.
+
+        APFS copy-on-write keeps the replaced database file's blocks alive
+        while any local snapshot references them, so reclaimed space stays
+        invisible to ``df`` until the snapshots are removed.  Never raises;
+        returns ``None`` off macOS or a dict with purge counters.
+        """
+        if sys.platform != 'darwin':
+            return None
+        try:
+            listing = subprocess.run(
+                ['tmutil', 'listlocalsnapshots', '/'],
+                capture_output=True, text=True, timeout=15)
+        except Exception:
+            return None
+        prefix = 'com.apple.TimeMachine.'
+        suffix = '.local'
+        names = [line.strip()[len(prefix):-len(suffix)]
+                 for line in listing.stdout.splitlines()
+                 if line.strip().startswith(prefix) and line.strip().endswith(suffix)]
+        if not names:
+            return None
+        deleted = failed = 0
+        for name in names:
+            try:
+                result = subprocess.run(
+                    ['tmutil', 'deletelocalsnapshots', name],
+                    capture_output=True, text=True, timeout=30)
+                if result.returncode == 0 or 'Deleted' in result.stdout:
+                    deleted += 1
+                else:
+                    failed += 1
+            except Exception:
+                failed += 1
+        return dict(snapshots_found=len(names), snapshots_deleted=deleted,
+                    snapshots_failed=failed)
+
     def reclaim_space(self):
-        with self._storage_maintenance(), self.connect() as db:
-            before = self._database_sizes()
-            before_bytes = before['database_bytes'] + before['wal_bytes']
-            if not db.execute('PRAGMA freelist_count').fetchone()[0]:
-                return dict(before_bytes=before_bytes, after_bytes=before_bytes,
-                            reclaimed_bytes=0, skipped=True)
-            page_bytes = (db.execute('PRAGMA page_count').fetchone()[0]
-                          * db.execute('PRAGMA page_size').fetchone()[0])
-            required = 2 * max(before['database_bytes'], page_bytes) + before['wal_bytes'] + 64 * 1024 * 1024
-            free = shutil.disk_usage(self.path.parent).free
-            if free < required:
-                raise StorageInsufficientSpace(required, free)
-            checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-            if checkpoint[0]:
-                raise StorageBusy('WAL仍被其他连接使用，请稍后重试')
-            db.execute('VACUUM')
-            checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
-            if checkpoint[0]:
-                raise StorageBusy('空间回收完成，但WAL仍被其他连接使用')
+        with self._storage_maintenance():
+            with self.connect() as db:
+                before = self._database_sizes()
+                before_bytes = before['database_bytes'] + before['wal_bytes']
+                freelist = db.execute('PRAGMA freelist_count').fetchone()[0]
+                if not freelist:
+                    return dict(before_bytes=before_bytes, after_bytes=before_bytes,
+                                reclaimed_bytes=0, skipped=True)
+                # VACUUM copies live pages into a temp file before swapping, so the
+                # headroom tracks active (non-free) pages rather than the bloated
+                # page count left behind by bulk record deletes.
+                active_bytes = ((db.execute('PRAGMA page_count').fetchone()[0] - freelist)
+                                * db.execute('PRAGMA page_size').fetchone()[0])
+                free = shutil.disk_usage(self.path.parent).free
+                required = 2 * active_bytes + before['wal_bytes'] + 64 * 1024 * 1024
+                if free >= required:
+                    checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    if checkpoint[0]:
+                        raise StorageBusy('WAL仍被其他连接使用，请稍后重试')
+                    db.execute('VACUUM')
+                    checkpoint = db.execute('PRAGMA wal_checkpoint(TRUNCATE)').fetchone()
+                    if checkpoint[0]:
+                        raise StorageBusy('空间回收完成，但WAL仍被其他连接使用')
+                    after = self._database_sizes()
+                    after_bytes = after['database_bytes'] + after['wal_bytes']
+                    reclaimed = max(0, before_bytes - after_bytes)
+                    snapshots = self._purge_apfs_snapshots() if reclaimed else None
+                    return dict(before_bytes=before_bytes, after_bytes=after_bytes,
+                                reclaimed_bytes=reclaimed, skipped=False,
+                                snapshots_purged=snapshots and snapshots['snapshots_deleted'],
+                                snapshots_failed=snapshots and snapshots['snapshots_failed'])
+            # In-place VACUUM needs 2× active pages (temp copy + write-back).
+            # When the disk cannot afford that, fall back to VACUUM INTO: it
+            # writes a compact copy alongside the original (~1× active pages),
+            # then atomically replaces the bloated file.
+            required_into = active_bytes + 16 * 1024 * 1024
+            if free < required_into:
+                raise StorageInsufficientSpace(required_into, free)
+            temp_path = Path(str(self.path) + '.vacuum-tmp')
+            if temp_path.exists():
+                temp_path.unlink()
+            try:
+                with self.connect() as db:
+                    db.execute("VACUUM INTO '%s'" % str(temp_path).replace("'", "''"))
+            except BaseException:
+                temp_path.unlink(missing_ok=True)
+                raise
+            # All connections are closed; swap in the compacted file.
+            for suffix in ('-wal', '-shm'):
+                sidecar = Path(str(self.path) + suffix)
+                if sidecar.exists():
+                    sidecar.unlink()
+            os.replace(temp_path, self.path)
+            # VACUUM INTO outputs a DELETE-journal database; restore WAL mode.
+            with self.connect() as db:
+                db.execute('PRAGMA journal_mode=WAL')
             after = self._database_sizes()
             after_bytes = after['database_bytes'] + after['wal_bytes']
+            reclaimed = max(0, before_bytes - after_bytes)
+            snapshots = self._purge_apfs_snapshots() if reclaimed else None
             return dict(before_bytes=before_bytes, after_bytes=after_bytes,
-                        reclaimed_bytes=max(0, before_bytes - after_bytes), skipped=False)
+                        reclaimed_bytes=reclaimed, skipped=False,
+                        snapshots_purged=snapshots and snapshots['snapshots_deleted'],
+                        snapshots_failed=snapshots and snapshots['snapshots_failed'])

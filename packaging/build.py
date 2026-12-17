@@ -93,6 +93,7 @@ def main():
         "--add-data", str(ROOT / "frontend/dist") + ":frontend/dist",
         "--add-data", str(ROOT / "frontend/src/sysmonitor_test/sysmonitor") + ":frontend/src/sysmonitor_test",
         "--add-data", str(ROOT / "report_assets") + ":report_assets",
+        "--add-data", str(ROOT / "data" / "process_sheet_cache.json") + ":data",
         "--add-data", str(ROOT / "device_top_capture.sh") + ":.",
         "--add-data", str(skill) + ":joyspace_assets/joyspace-kit",
         # Keep Node out of PyInstaller binary dependency discovery and signing.

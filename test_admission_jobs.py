@@ -466,6 +466,17 @@ class AdmissionJobsTests(unittest.TestCase):
                 self.assertNotIn("/Users", message)
         self.assertIn("build/ImportError", jobs._generation_error("build", ModuleNotFoundError("SECRET")))
 
+    def test_build_slate_error_forwards_fixed_safe_message(self):
+        from perf_slate import SlateError
+        safe = "模板缺少唯一的「总资源占用」标题（匹配 0 处）。"
+        message = jobs._generation_error("build", SlateError(safe))
+        self.assertIn(safe, message)
+        self.assertIn("build/ValueError", message)
+        # Plain ValueError (not SlateError) must NOT be forwarded.
+        plain = jobs._generation_error("build", ValueError("SECRET"))
+        self.assertNotIn("SECRET", plain)
+        self.assertIn("build/ValueError", plain)
+
     def test_generation_failures_are_safe_and_never_retried(self):
         self.builder.side_effect = ValueError("SECRET /Users/private/password")
         self.create()

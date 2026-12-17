@@ -31,11 +31,13 @@ interface ChartProps {
   percentiles?: Record<string, { p95?: number | null; p99?: number | null }>
   defaultShowPercentiles?: boolean
   sourceFormat?: string
+  // 合并会话连续模式：各分段在 X 轴首尾相接，消除中断时间间隔
+  continuous?: boolean
 }
 
 // 数值格式化与请求类型统一来自 API 层。
 
-export function SeriesChart({ title, unit, metrics, references, data, loading, error, mode = 'line', note, percentiles, defaultShowPercentiles = false, sourceFormat }: ChartProps) {
+export function SeriesChart({ title, unit, metrics, references, data, loading, error, mode = 'line', note, percentiles, defaultShowPercentiles = false, sourceFormat, continuous }: ChartProps) {
   const isTop = sourceFormat === 'top'
   const [topAxis, setTopAxis] = useState<'cycle' | 'time'>('cycle')
   const cycleAxis = isTop && topAxis === 'cycle'
@@ -46,6 +48,38 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
   const displayUnit = memoryUnit ? '' : unit
   const hasData = Boolean(data?.points.some((point) => metrics.some(({ field }) => typeof point[field] === 'number' && Number.isFinite(point[field])))
     || references?.some(({ data: source, field }) => source?.points.some((point) => typeof point[field] === 'number' && Number.isFinite(point[field]))))
+  // 连续模式：按分段计算偏移，使各段在 X 轴首尾相接，段间留小间隔。
+  const SEGMENT_GAP = 5000 // 分段间隔离散毫秒（偏移后时间轴上的 5 秒间隔）
+  const continuousOffsets = (() => {
+    if (!continuous) return null
+    const allPoints = [
+      ...(data?.points ?? []),
+      ...(references ?? []).flatMap((ref) => ref.data?.points ?? []),
+    ]
+    if (!allPoints.length) return null
+    // 按 segment 分组，取各段最小/最大 ts
+    const segRange = new Map<number, { min: number; max: number }>()
+    for (const point of allPoints) {
+      const range = segRange.get(point.segment)
+      if (range) { range.min = Math.min(range.min, point.ts); range.max = Math.max(range.max, point.ts) }
+      else segRange.set(point.segment, { min: point.ts, max: point.ts })
+    }
+    const segments = [...segRange.entries()].sort((a, b) => a[0] - b[0])
+    if (segments.length <= 1) return null
+    // 计算各段偏移：第一段偏移 0，后续段偏移使前段末端 + GAP = 后段起点
+    const offsets = new Map<number, number>()
+    let cursor = 0
+    for (const [seg, { min, max }] of segments) {
+      if (offsets.size === 0) {
+        offsets.set(seg, cursor - min)
+      } else {
+        cursor += SEGMENT_GAP
+        offsets.set(seg, cursor - min)
+      }
+      cursor += max - min
+    }
+    return offsets
+  })()
   useEffect(() => {
     if (!host.current || !hasData || loading || error) return
     const element = host.current
@@ -58,7 +92,7 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
     const topTooltips = sources.map(({ field, label, data: source, scale = 1 }) => {
       const entries = new Map<number, string[]>()
       if (isTop) source?.points.forEach((point) => {
-        const x = cycleAxis ? point.cycle : point.ts
+        const x = cycleAxis ? point.cycle : continuousOffsets ? point.ts + continuousOffsets.get(point.segment)! : point.ts
         const raw = point[field]
         const value = typeof raw === 'number' && Number.isFinite(raw) ? scaleMetric(raw, scale) : null
         const text = memoryUnit ? formatMemory(value, memoryUnit) : formatMetricValue(value, unit)
@@ -70,11 +104,22 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
       })
       return entries
     })
+    // 连续模式：建立偏移时间 → 原始时间+段号 的映射，用于 tooltip 显示原始时间。
+    const continuousLookup = continuousOffsets ? (() => {
+      const map = new Map<number, { ts: number; segment: number }>()
+      for (const { data: source } of sources) {
+        source?.points.forEach((point) => {
+          const x = point.ts + continuousOffsets.get(point.segment)!
+          if (!map.has(x)) map.set(x, { ts: point.ts, segment: point.segment })
+        })
+      }
+      return map
+    })() : null
     const option: EChartsOption = {
       animation: false,
       color: ['#4f6cf6', '#11a897', '#ed9b3b', '#b178e8', '#e16c87'],
       textStyle: { fontFamily: 'system-ui, sans-serif', color: '#62718a' },
-      aria: { enabled: true, description: `${title}${displayUnit ? `，${displayUnit}` : ''}，横轴为${cycleAxis ? '实际采样周期' : '本地时间'}。` },
+      aria: { enabled: true, description: `${title}${displayUnit ? `，${displayUnit}` : ''}，横轴为${cycleAxis ? '实际采样周期' : continuousOffsets ? '连续时间（分段拼接）' : '本地时间'}。` },
       tooltip: {
         trigger: mode === 'scatter' ? 'item' : 'axis', renderMode: 'richText', confine: true,
         formatter: (params) => {
@@ -91,7 +136,7 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
               return topTooltips[item.seriesIndex ?? -1]?.get(x) ?? []
             }).join('\n')
           }
-          return [formatTime(timestamp), ...items.map((item) => {
+          return [continuousLookup && timestamp != null ? `段 ${continuousLookup.get(timestamp)?.segment ?? '?'} · 原始时间 ${formatTime(continuousLookup.get(timestamp)?.ts)}` : formatTime(timestamp), ...items.map((item) => {
             const raw = Array.isArray(item.value) ? item.value[1] : null
             const value = typeof raw === 'number' ? raw : null
             const text = memoryUnit ? formatMemory(value, memoryUnit) : formatMetricValue(value, unit)
@@ -103,10 +148,10 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
       legend: { top: 0, type: 'scroll', textStyle: { color: '#62718a', fontSize: 11 } },
       grid: { top: 50, left: 88, right: 28, bottom: 94 },
       xAxis: {
-        type: cycleAxis ? 'value' : 'time', min: 'dataMin', max: 'dataMax', name: cycleAxis ? '采样周期' : '本地时间', nameLocation: 'middle', nameGap: 47,
+        type: cycleAxis ? 'value' : 'time', min: 'dataMin', max: 'dataMax', name: cycleAxis ? '采样周期' : continuousOffsets ? '连续时间（段间隔离）' : '本地时间', nameLocation: 'middle', nameGap: 47,
         minInterval: cycleAxis ? 1 : undefined,
-        axisLabel: { hideOverlap: true, formatter: (value: number) => cycleAxis ? formatNumber(value, 0) : formatTime(value, 'axis') },
-        axisPointer: { snap: cycleAxis ? true : undefined, label: { formatter: (params) => cycleAxis ? `周期 ${formatNumber(Number(params.value), 0)}` : formatTime(Number(params.value)) } },
+        axisLabel: { hideOverlap: true, formatter: (value: number) => cycleAxis ? formatNumber(value, 0) : continuousOffsets ? `段${continuousLookup?.get(value)?.segment ?? '·'}` : formatTime(value, 'axis') },
+        axisPointer: { snap: cycleAxis ? true : undefined, label: { formatter: (params) => cycleAxis ? `周期 ${formatNumber(Number(params.value), 0)}` : continuousOffsets ? `段 ${continuousLookup?.get(Number(params.value))?.segment ?? '?'} · ${formatTime(continuousLookup?.get(Number(params.value))?.ts)}` : formatTime(Number(params.value)) } },
         splitLine: { show: false }, axisLine: { lineStyle: { color: '#d9e1ec' } },
       },
       yAxis: {
@@ -114,35 +159,49 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
         axisLabel: { formatter: (value: number) => memoryUnit ? formatMemory(value, memoryUnit) : formatMetricValue(value, unit) },
         splitLine: { lineStyle: { color: '#edf1f6', type: 'dashed' } },
       },
-      dataZoom: [{ type: 'inside' }, { type: 'slider', height: 16, bottom: 2, borderColor: 'transparent', labelFormatter: (value: number) => cycleAxis ? `周期 ${formatNumber(value, 0)}` : formatTime(value) }],
+      dataZoom: [{ type: 'inside' }, { type: 'slider', height: 16, bottom: 2, borderColor: 'transparent', labelFormatter: (value: number) => cycleAxis ? `周期 ${formatNumber(value, 0)}` : continuousOffsets ? `段${continuousLookup?.get(value)?.segment ?? '·'}` : formatTime(value) }],
       series: sources.map(({ field, label, data: source, scale = 1, reference }) => {
         const seriesMode = reference ? 'line' : mode
         const values: (number | null)[][] = []
         source?.points.forEach((point, index) => {
           const previous = source.points[index - 1]
           // 周期轴不受秒精度时间重复影响；不重编号、不拼接独立降采样的数据。
-          const x = cycleAxis ? point.cycle : point.ts
+          const x = cycleAxis ? point.cycle : continuousOffsets ? point.ts + continuousOffsets.get(point.segment)! : point.ts
           const discontinuous = previous && (point.segment !== previous.segment || point.pid !== previous.pid
             || (cycleAxis ? point.cycle !== previous.cycle + 1 : point.cycle > previous.cycle + 1 || point.ts <= previous.ts || (isTop && point.cycle <= previous.cycle)))
           if (seriesMode === 'line' && discontinuous) values.push([x, null])
           const value = point[field]
           values.push([x, typeof value === 'number' && Number.isFinite(value) ? scaleMetric(value, scale) : null])
         })
+        // 连续模式：在分段边界画竖线标识；与 P95/P99 水平参考线合并到同一 markLine。
+        const segmentBoundaries = continuousOffsets ? (() => {
+          const segPoints = new Map<number, number>()
+          source?.points.forEach((point) => {
+            const x = point.ts + continuousOffsets.get(point.segment)!
+            if (!segPoints.has(point.segment)) segPoints.set(point.segment, x)
+          })
+          return [...segPoints.entries()].sort((a, b) => a[1] - b[1]).slice(1).map(([seg, x]) => ({ name: `段 ${seg}`, xAxis: x }))
+        })() : []
+        const percentileLines = (['p95', 'p99'] as const).flatMap((key) => {
+          const value = roundMetric(percentiles?.[field]?.[key])
+          return value !== null
+            ? [{ name: `${label} ${key.toUpperCase()} · ${formatStatistic(value, unit)}`, yAxis: value }]
+            : []
+        })
+        const markLineData: Record<string, unknown>[] = [
+          ...(showPercentiles && !reference ? percentileLines : []),
+          ...segmentBoundaries.map((boundary) => ({ ...boundary, lineStyle: { type: 'solid', width: 1, color: '#d9e1ec' }, label: { show: true, position: 'insideEndTop', formatter: boundary.name } })),
+        ]
         return {
           name: label, type: seriesMode, data: values, connectNulls: false,
           showSymbol: true, symbolSize: seriesMode === 'scatter' ? 6 : 3,
           lineStyle: { width: reference ? 3 : 2, type: reference ? 'dashed' : 'solid' },
           z: reference ? 4 : 3, emphasis: { focus: 'series' },
-          markLine: showPercentiles && !reference ? {
+          markLine: markLineData.length ? {
             silent: true, symbol: 'none',
             lineStyle: { type: 'dashed', width: 1 },
             label: { show: true, position: 'insideEndTop', formatter: '{b}' },
-            data: (['p95', 'p99'] as const).flatMap((key) => {
-              const value = roundMetric(percentiles?.[field]?.[key])
-              return value !== null
-                ? [{ name: `${label} ${key.toUpperCase()} · ${formatStatistic(value, unit)}`, yAxis: value }]
-                : []
-            }),
+            data: markLineData,
           } : undefined,
         }
       }),
@@ -159,7 +218,7 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
     observer.observe(element)
     resize()
     return () => { observer.disconnect(); chart?.dispose() }
-  }, [data, metrics, references, title, unit, mode, hasData, loading, error, memoryUnit, displayUnit, percentiles, showPercentiles, isTop, cycleAxis])
+  }, [data, metrics, references, title, unit, mode, hasData, loading, error, memoryUnit, displayUnit, percentiles, showPercentiles, isTop, cycleAxis, continuousOffsets])
 
   return (
     <section className="panel chart-panel" aria-label={title}>
@@ -172,6 +231,7 @@ export function SeriesChart({ title, unit, metrics, references, data, loading, e
         : <div ref={host} className="chart" role="img" aria-label={`${title}趋势${displayUnit ? `，单位 ${displayUnit}` : ''}`} />}
       <p className="chart-caption">
         {data && !error && !loading && `${data.sampled ? '已降采样 · 限额内优先保留极值' : '原始记录'} · 展示 ${formatNumber(data.points.length, 0)} / ${formatNumber(data.total, 0)} 条。`}
+        {continuousOffsets && '连续模式：各分段首尾相接，段间留隔离间隔；悬浮显示原始时间，竖线标识段边界。'}
         {isTop && (cycleAxis ? '按实际采样周期绘制，不代表等间隔时间；原始时间见悬浮提示。重复周期、跨段、PID 变化及缺失仍断线。' : '按原始时间绘制；同秒样本可能重叠，悬浮提示保留同坐标样本，可切换采样周期轴。')}
         {note || '拖动底部滑块缩放；缺失记录不补零。'}
       </p>
@@ -288,8 +348,8 @@ export function Trend({ path, statisticsPath, active = true, ...props }: Omit<Ch
 }
 
 // 按需加载精确统计，避免打开会话时同时排序所有指标。
-export function StatisticsPanel({ title, path, trendPath, disabled, sourceFormat }: {
-  title: string; path: string | null; trendPath: string | null; disabled: boolean; sourceFormat?: string
+export function StatisticsPanel({ title, path, trendPath, disabled, sourceFormat, continuous }: {
+  title: string; path: string | null; trendPath: string | null; disabled: boolean; sourceFormat?: string; continuous?: boolean
 }) {
   const [open, setOpen] = useState(false)
   const [field, setField] = useState('')
@@ -313,7 +373,7 @@ export function StatisticsPanel({ title, path, trendPath, disabled, sourceFormat
         <label className="metric-select">查看任意数值指标趋势 <select value={field} disabled={disabled} onChange={(event) => setField(event.target.value)}>
           <option value="">选择指标</option>{Object.entries(data.metrics).map(([key, item]) => <option key={key} value={key}>{item.label} · {key}</option>)}
         </select></label>
-        {metric && <Trend sourceFormat={sourceFormat} path={trendPath} percentiles={data.metrics} title={metric.label} unit={metric.unit} metrics={[{ field, label: metric.label }]} mode="scatter" note={metric.note || '全部数值字段均可查看；缺失不补零。'} />}
+        {metric && <Trend sourceFormat={sourceFormat} path={trendPath} percentiles={data.metrics} title={metric.label} unit={metric.unit} metrics={[{ field, label: metric.label }]} mode="scatter" continuous={continuous} note={metric.note || '全部数值字段均可查看；缺失不补零。'} />}
         {Object.entries(data.categories).map(([key, category]) => <details key={key}>
           <summary>{category.label}（{key}）· {formatNumber(category.count, 0)} 个有效样本</summary>
           <p>{category.note || '分类频数按原始样本计算，不代表时间占比。'}</p>

@@ -400,17 +400,236 @@ class StorageTests(unittest.TestCase):
         with patch('perf_storage.shutil.disk_usage', return_value=SimpleNamespace(free=1)):
             with self.assertRaises(StorageInsufficientSpace) as caught:
                 self.store.reclaim_space()
-        self.assertGreaterEqual(caught.exception.required_bytes, before * 2)
+        self.assertGreater(caught.exception.required_bytes, 0)
         self.assertEqual(caught.exception.free_bytes, 1)
         self.assertEqual(self.store.path.stat().st_size, before)
+
+    def test_reclaim_via_vacuum_into_when_disk_constrained(self):
+        self.create_free_pages()
+        with self.store.connect() as db:
+            active = ((db.execute('PRAGMA page_count').fetchone()[0]
+                       - db.execute('PRAGMA freelist_count').fetchone()[0])
+                      * db.execute('PRAGMA page_size').fetchone()[0])
+        # Enough headroom for VACUUM INTO (~1× active + 16MB margin) but not
+        # for in-place VACUUM (2× active + WAL + 64MB).
+        fake_free = active + 32 * 1024 * 1024
+        with patch('perf_storage.shutil.disk_usage',
+                   return_value=SimpleNamespace(free=fake_free)):
+            result = self.store.reclaim_space()
+        self.assertFalse(result['skipped'])
+        self.assertGreater(result['reclaimed_bytes'], 0)
+        self.assertLess(result['after_bytes'], result['before_bytes'])
+        # Database remains functional after the atomic swap.
+        self.assertFalse(self.store.storage_usage()['reclaimable_bytes'])
+        self.assertFalse(Path(str(self.store.path) + '.vacuum-tmp').exists())
+
+    def test_purge_apfs_snapshots_off_macos(self):
+        with patch('perf_storage.sys.platform', 'linux'):
+            self.assertIsNone(self.store._purge_apfs_snapshots())
+
+    def test_purge_apfs_snapshots_parses_and_deletes(self):
+        listing = ("Snapshots for disk /:\n"
+                   "com.apple.TimeMachine.2026-12-04-102416.local\n"
+                   "com.apple.TimeMachine.2026-12-04-092335.local\n")
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ['tmutil', 'listlocalsnapshots']:
+                return SimpleNamespace(returncode=0, stdout=listing, stderr='')
+            return SimpleNamespace(returncode=0,
+                                   stdout=f"Deleted local snapshot '{cmd[2]}'", stderr='')
+
+        with patch('perf_storage.sys.platform', 'darwin'), \
+                patch('perf_storage.subprocess.run', side_effect=fake_run):
+            result = self.store._purge_apfs_snapshots()
+        self.assertEqual(result, dict(snapshots_found=2, snapshots_deleted=2, snapshots_failed=0))
+
+    def test_purge_apfs_snapshots_counts_failures(self):
+        listing = ("com.apple.TimeMachine.2026-12-04-102416.local\n"
+                   "com.apple.TimeMachine.2026-12-04-092335.local\n")
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            if cmd[:2] == ['tmutil', 'listlocalsnapshots']:
+                return SimpleNamespace(returncode=0, stdout=listing, stderr='')
+            if len(calls) == 2:  # first delete fails
+                return SimpleNamespace(returncode=1, stdout='Failed to delete', stderr='')
+            return SimpleNamespace(returncode=0, stdout='Deleted', stderr='')
+
+        with patch('perf_storage.sys.platform', 'darwin'), \
+                patch('perf_storage.subprocess.run', side_effect=fake_run):
+            result = self.store._purge_apfs_snapshots()
+        self.assertEqual(result, dict(snapshots_found=2, snapshots_deleted=1, snapshots_failed=1))
+
+    def test_reclaim_purges_snapshots_on_macos(self):
+        self.create_free_pages()
+        listing = "com.apple.TimeMachine.2026-12-04-102416.local\n"
+
+        def fake_run(cmd, **kwargs):
+            if cmd[:2] == ['tmutil', 'listlocalsnapshots']:
+                return SimpleNamespace(returncode=0, stdout=listing, stderr='')
+            return SimpleNamespace(returncode=0, stdout='Deleted', stderr='')
+
+        with patch('perf_storage.sys.platform', 'darwin'), \
+                patch('perf_storage.subprocess.run', side_effect=fake_run):
+            result = self.store.reclaim_space()
+        self.assertFalse(result['skipped'])
+        self.assertGreater(result['reclaimed_bytes'], 0)
+        self.assertEqual(result['snapshots_purged'], 1)
+        self.assertEqual(result['snapshots_failed'], 0)
+
+    def test_reclaim_skipped_does_not_purge_snapshots(self):
+        with patch('perf_storage.sys.platform', 'darwin'), \
+                patch('perf_storage.subprocess.run') as run_mock:
+            result = self.store.reclaim_space()
+        self.assertTrue(result['skipped'])
+        run_mock.assert_not_called()
+
+    def test_trim_records_and_reimport_roundtrip(self):
+        path = self.log('capture.log', SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('capture.log', stream)])['id']
+        with self.store.connect() as db:
+            db.execute('INSERT INTO report_cache VALUES (?,?,?)', (sid, 'v', b'cache'))
+            db.execute('INSERT INTO process_groups VALUES (?,?,?)', (sid, 'g', '{}'))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM records WHERE session=?', (sid,)).fetchone()[0], 1)
+        result = self.store.trim_records([sid])
+        self.assertEqual(result, dict(trimmed_ids=[sid], missing_ids=[], warnings=[],
+                                      records_removed=1))
+        summary = self.store.session(sid)['summary']
+        self.assertTrue(summary['records_trimmed'])
+        self.assertIn('records_trimmed_at', summary)
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM records WHERE session=?', (sid,)).fetchone()[0], 0)
+            # Caches, groups and log ownership survive trim.
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM report_cache WHERE session=?', (sid,)).fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM process_groups WHERE session=?', (sid,)).fetchone()[0], 1)
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM session_logs WHERE session=?', (sid,)).fetchone()[0], 1)
+        usage = self.store.storage_usage()
+        row = next(s for s in usage['sessions'] if s['id'] == sid)
+        self.assertTrue(row['records_trimmed'])
+        self.assertFalse(row['can_trim'])
+        self.assertTrue(row['can_reimport'])
+        with self.assertRaisesRegex(ValueError, '已精简'):
+            self.store.overview(sid)
+        result = self.store.reimport_records(sid)
+        self.assertEqual(result['id'], sid)
+        self.assertTrue(result['reimported'])
+        self.assertEqual(result['records'], 1)
+        summary = self.store.session(sid)['summary']
+        self.assertNotIn('records_trimmed', summary)
+        self.assertNotIn('records_trimmed_at', summary)
+        self.assertEqual(summary['counts'], {'S': 1, 'P': 0, 'D': 0, 'DE': 0, 'DP': 0})
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM records WHERE session=?', (sid,)).fetchone()[0], 1)
+        usage = self.store.storage_usage()
+        row = next(s for s in usage['sessions'] if s['id'] == sid)
+        self.assertFalse(row['records_trimmed'])
+        self.assertTrue(row['can_trim'])
+        self.assertFalse(row['can_reimport'])
+        self.assertEqual(self.store.overview(sid)['stats']['samples'], 1)
+
+    def test_trim_rejects_merged_unmanaged_and_missing_logs(self):
+        self.session('unmanaged')
+        result = self.store.trim_records(['unmanaged'])
+        self.assertEqual(result['trimmed_ids'], [])
+        self.assertEqual(result['missing_ids'], [])
+        self.assertEqual(len(result['warnings']), 1)
+        self.assertIn('没有关联', result['warnings'][0])
+        first, second = self.merge_source(), self.merge_source(60000)
+        merged = self.store.merge_sessions([first, second])['id']
+        result = self.store.trim_records([merged])
+        self.assertEqual(result['trimmed_ids'], [])
+        self.assertIn('合并会话', result['warnings'][0])
+        self.session('missing_log')
+        log_path = self.log('gone.log', SAMPLE)
+        self.store.register_session_logs('missing_log', [log_path])
+        log_path.unlink()
+        result = self.store.trim_records(['missing_log'])
+        self.assertEqual(result['trimmed_ids'], [])
+        self.assertIn('已缺失', result['warnings'][0])
+        path = self.log('keep.log', SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('keep.log', stream)])['id']
+        self.store.trim_records([sid])
+        result = self.store.trim_records([sid])
+        self.assertEqual(result['trimmed_ids'], [])
+        self.assertIn('已精简', result['warnings'][0])
+        result = self.store.trim_records(['absent'])
+        self.assertEqual(result['missing_ids'], ['absent'])
+        for invalid in ('not-a-list', [''], [1]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.trim_records(invalid)
+
+    def test_reimport_validation(self):
+        path = self.log('capture.log', SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('capture.log', stream)])['id']
+        with self.assertRaisesRegex(ValueError, '未精简'):
+            self.store.reimport_records(sid)
+        with self.assertRaises(KeyError):
+            self.store.reimport_records('absent')
+        for invalid in ('', ' ', 'x' * 129):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.reimport_records(invalid)
+        self.store.trim_records([sid])
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, '不存在'):
+            self.store.reimport_records(sid)
+        # Directory asset with no importable files left (distinct content to avoid
+        # fingerprint dedup returning the previous session).
+        alt_sample = SAMPLE.replace(b'946684800123', b'946684800124')
+        folder = self.root / 'adb_logs' / uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        log_file = folder / 'perf.log'
+        log_file.write_bytes(alt_sample)
+        with log_file.open('rb') as stream:
+            stream._capture_log_directory = folder
+            dir_sid = self.store.import_files([('perf.log', stream)])['id']
+        self.assertNotEqual(dir_sid, sid)
+        self.store.trim_records([dir_sid])
+        log_file.unlink()
+        with self.assertRaisesRegex(ValueError, '没有可导入'):
+            self.store.reimport_records(dir_sid)
+
+    def test_reimport_from_capture_directory(self):
+        folder = self.root / 'adb_logs' / uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        path = folder / 'perf.log'
+        path.write_bytes(SAMPLE)
+        with path.open('rb') as stream:
+            stream._capture_log_directory = folder
+            sid = self.store.import_files([('perf.log', stream)])['id']
+        self.store.trim_records([sid])
+        result = self.store.reimport_records(sid)
+        self.assertTrue(result['reimported'])
+        self.assertEqual(result['records'], 1)
+        self.assertEqual(self.store.overview(sid)['stats']['samples'], 1)
+
+    def test_reclaim_after_trim(self):
+        path = self.log('capture.log', SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('capture.log', stream)])['id']
+        with self.store.connect() as db:
+            db.executemany('INSERT INTO records(session,kind,data) VALUES (?,?,?)',
+                           [(sid, 'S', 'x' * 500)] * 500)
+        self.store.trim_records([sid])
+        self.assertGreater(self.store.storage_usage()['reclaimable_bytes'], 0)
+        result = self.store.reclaim_space()
+        self.assertFalse(result['skipped'])
+        self.assertGreater(result['reclaimed_bytes'], 0)
+        self.assertLess(result['after_bytes'], result['before_bytes'])
 
     def test_active_connection_and_cross_instance_maintenance_protection(self):
         other = Store(self.store.path)
         with self.store.connect():
             self.assertEqual(other.storage_usage()['sessions'], [])
-            for action in (other.reclaim_space, lambda: other.delete_many([])):
-                with self.assertRaises(StorageBusy):
-                    action()
+            # reclaim_space still needs the exclusive maintenance lock.
+            with self.assertRaises(StorageBusy):
+                other.reclaim_space()
+            # delete_many uses ordinary connections (WAL + import_lock), so a
+            # concurrent read no longer blocks it.
+            self.assertEqual(other.delete_many([])['deleted_ids'], [])
         failures = []
         def competing():
             try:
@@ -437,10 +656,13 @@ class StorageTests(unittest.TestCase):
                        "WHEN old.id='two' BEGIN SELECT RAISE(ABORT, 'blocked'); END")
         with self.assertRaises(__import__('sqlite3').IntegrityError):
             self.store.delete_many(['one', 'two'])
-        self.assertEqual(len(self.store.sessions()), 2)
-        self.assertTrue(path.exists())
+        # Per-session transactions: 'one' is committed, 'two' is rolled back.
+        self.assertEqual(len(self.store.sessions()), 1)
+        self.assertEqual(self.store.sessions()[0]['id'], 'two')
         with self.store.connect() as db:
-            self.assertEqual(db.execute('SELECT state FROM storage_assets').fetchone()[0], 'active')
+            self.assertEqual(db.execute('SELECT state FROM storage_assets').fetchone()[0], 'pending')
+        # The failed asset stays pending for retry; the file is preserved.
+        self.assertTrue(path.exists())
 
     def test_import_failure_rolls_back_log_registration(self):
         path = self.log(content=SAMPLE)
@@ -614,11 +836,13 @@ class StorageApiTests(unittest.TestCase):
             response = self.client.get('/api/storage', headers=self.headers)
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual([row['id'] for row in response.json()['sessions']], [sid])
-            # Read concurrency must not weaken destructive maintenance protection.
+            # reclaim_space still needs the exclusive maintenance lock.
             self.assertEqual(self.post('reclaim').status_code, 409)
-            self.assertEqual(self.post('delete', {'confirm': True, 'session_ids': [sid]}).status_code, 409)
+            # delete_many uses ordinary connections, so a concurrent read does
+            # not block it.
+            self.assertEqual(self.post('delete', {'confirm': True, 'session_ids': [sid]}).status_code, 200)
         self.assertEqual(self.client.get('/api/storage', headers=self.headers).status_code, 200)
-        self.assertEqual(self.store.session(sid)['id'], sid)
+        self.assertEqual(len(self.store.sessions()), 0)
 
     def test_queries_during_usage_keep_maintenance_blocked(self):
         from concurrent.futures import ThreadPoolExecutor
@@ -641,8 +865,10 @@ class StorageApiTests(unittest.TestCase):
                 self.assertEqual([row['id'] for row in response.json()], [sid])
                 self.assertEqual(self.post('reclaim').status_code, 409)
                 self.assertEqual(self.upload().status_code, 409)
-                with self.assertRaises(StorageBusy):
-                    self.store.delete_many([sid])
+                # delete_many uses ordinary connections; a concurrent read
+                # (storage_usage) does not block it.
+                result = self.store.delete_many([sid])
+                self.assertEqual(result['deleted_ids'], [sid])
             finally:
                 release.set()
             self.assertEqual(pending.result(timeout=5).status_code, 200)
@@ -688,6 +914,127 @@ class StorageApiTests(unittest.TestCase):
         self.assertEqual(self.post('retry-cleanup').json()['logs_freed_bytes'], len(SAMPLE))
         self.assertFalse(path.exists())
 
+
+    def test_trim_and_reimport_api(self):
+        path = self.root / 'adb_logs' / 'captured.log'
+        path.parent.mkdir()
+        path.write_bytes(SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('captured.log', stream)])['id']
+        # Trim via API
+        response = self.post('trim', {'confirm': True, 'session_ids': [sid]})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result['trimmed_ids'], [sid])
+        self.assertEqual(result['records_removed'], 1)
+        # Usage reflects trimmed state
+        response = self.client.get('/api/storage', headers=self.headers)
+        row = next(s for s in response.json()['sessions'] if s['id'] == sid)
+        self.assertTrue(row['records_trimmed'])
+        self.assertTrue(row['can_reimport'])
+        self.assertFalse(row['can_trim'])
+        # Trim again → warning, not error
+        response = self.post('trim', {'confirm': True, 'session_ids': [sid]})
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()['warnings'])
+        # Reimport via API
+        response = self.post('reimport', {'confirm': True, 'session_id': sid})
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertTrue(result['reimported'])
+        self.assertEqual(result['records'], 1)
+        # Reimport again → 400 (not trimmed)
+        response = self.post('reimport', {'confirm': True, 'session_id': sid})
+        self.assertEqual(response.status_code, 400)
+        # Missing session → 404
+        response = self.post('reimport', {'confirm': True, 'session_id': 'absent'})
+        self.assertEqual(response.status_code, 404)
+        # Validation: missing required fields
+        self.assertEqual(self.post('trim').status_code, 422)
+        self.assertEqual(self.post('reimport').status_code, 422)
+        self.assertEqual(self.post('trim', {'confirm': True, 'session_ids': []}).status_code, 422)
+        # Confirmation required
+        self.assertEqual(self.post('trim', {'confirm': False, 'session_ids': [sid]}).status_code, 400)
+        self.assertEqual(self.post('reimport', {'confirm': False, 'session_id': sid}).status_code, 400)
+        # Token required
+        self.assertEqual(self.client.post('/api/storage/trim',
+                         json={'confirm': True, 'session_ids': [sid]}).status_code, 403)
+        self.assertEqual(self.client.post('/api/storage/reimport',
+                         json={'confirm': True, 'session_id': sid}).status_code, 403)
+
+    def test_trim_holds_shared_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+        path = self.root / 'adb_logs' / 'captured.log'
+        path.parent.mkdir()
+        path.write_bytes(SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('captured.log', stream)])['id']
+        entered, release = threading.Event(), threading.Event()
+        original = self.store.trim_records
+        def blocked(*args, **kwargs):
+            entered.set()
+            if not release.wait(10):
+                raise RuntimeError('test timed out')
+            return original(*args, **kwargs)
+        with patch.object(self.store, 'trim_records', side_effect=blocked), \
+                ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(self.post, 'trim', {'confirm': True, 'session_ids': [sid]})
+            try:
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.upload().status_code, 409)
+                self.assertEqual(self.post('reclaim').status_code, 409)
+            finally:
+                release.set()
+            self.assertEqual(pending.result(timeout=5).status_code, 200)
+        self.assertEqual(self.upload().status_code, 200)
+
+    def test_trim_succeeds_with_active_read_connection(self):
+        """trim must not 409 when a concurrent read holds a connection slot."""
+        from concurrent.futures import ThreadPoolExecutor
+        path = self.root / 'adb_logs' / 'captured.log'
+        path.parent.mkdir()
+        path.write_bytes(SAMPLE)
+        with path.open('rb') as stream:
+            sid = self.store.import_files([('captured.log', stream)])['id']
+        held, release = threading.Event(), threading.Event()
+
+        def reader():
+            with self.store.connect() as db:
+                db.execute('SELECT COUNT(*) FROM records').fetchone()
+                held.set()
+                if not release.wait(10):
+                    raise RuntimeError('test timed out')
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(reader)
+            self.assertTrue(held.wait(5))
+            self.assertGreater(self.store._storage_gate.active, 0)
+            result = self.store.trim_records([sid])
+            release.set()
+        self.assertEqual(result['trimmed_ids'], [sid])
+        self.assertEqual(result['records_removed'], 1)
+
+    def test_delete_succeeds_with_active_read_connection(self):
+        """delete_many must not 409 when a concurrent read holds a connection slot."""
+        from concurrent.futures import ThreadPoolExecutor
+        sid = self.upload().json()['id']
+        held, release = threading.Event(), threading.Event()
+
+        def reader():
+            with self.store.connect() as db:
+                db.execute('SELECT COUNT(*) FROM records').fetchone()
+                held.set()
+                if not release.wait(10):
+                    raise RuntimeError('test timed out')
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(reader)
+            self.assertTrue(held.wait(5))
+            self.assertGreater(self.store._storage_gate.active, 0)
+            result = self.store.delete_many([sid])
+            release.set()
+        self.assertEqual(result['deleted_ids'], [sid])
+        self.assertEqual(len(self.store.sessions()), 0)
 
     def test_reclaim_space_failure_and_lock_release(self):
         sid = self.upload().json()['id']

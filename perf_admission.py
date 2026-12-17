@@ -12,13 +12,13 @@ import base64
 import io
 import json
 import math
+import os
 from pathlib import Path
 
 import perf_slate
 from perf_groups import reject_qnx_if_present
 from perf_metrics import round_metric, scale_metric
 from perf_report_data import KDMIPS_PER_CORE, REQUIRED_PROCESSES, build_report_data
-from perf_report_ui import EXCEL_BUDGETS
 
 _SCENES = {"background", "foreground", "unknown"}
 _GROUP_SCENES = {"前台": "foreground", "后台": "background"}
@@ -106,9 +106,9 @@ def _statistics(processes, schema, scene, windows, factor, plain=()):
 
 
 def _chart_runs(points, field, divisor=1):
-    """Full-sample ordinal axis; missing data and discontinuities never connect."""
+    """Time-axis runs; missing data and discontinuities never connect."""
     runs, run, previous = [], [], None
-    for index, point in enumerate(points):
+    for point in points:
         value = scale_metric(point.get(field), divisor=divisor)
         ts, cycle = point.get("ts"), point.get("cycle")
         valid = value is not None and _valid(ts) and _valid(cycle)
@@ -119,53 +119,175 @@ def _chart_runs(points, field, divisor=1):
             runs.append(run)
             run = []
         if valid:
-            run.append((index, value))
+            run.append((ts, value))
         previous = point if valid else None
     if run:
         runs.append(run)
     return runs
 
 
-def _chart_image(points, field, divisor, title, color):
-    # Pillow's bundled font keeps offline builds independent of system CJK fonts.
-    from PIL import Image, ImageDraw, ImageFont
+def _fmt_ts(ts):
+    """Format a millisecond timestamp as HH:MM:SS."""
+    import time
+    return time.strftime("%H:%M:%S", time.localtime(ts / 1000))
 
-    image = Image.new("RGB", (perf_slate.CHART_WIDTH, perf_slate.CHART_HEIGHT), "white")
+
+def _cjk_font(size):
+    """Load a system CJK-capable truetype font, falling back to Pillow default."""
+    from PIL import ImageFont
+    import sys
+    candidates = []
+    if sys.platform == "darwin":
+        candidates = [
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ]
+    elif sys.platform == "win32":
+        windir = os.environ.get("WINDIR", r"C:\Windows")
+        candidates = [
+            os.path.join(windir, "Fonts", "msyh.ttc"),
+            os.path.join(windir, "Fonts", "msyh.ttf"),
+            os.path.join(windir, "Fonts", "simhei.ttf"),
+            os.path.join(windir, "Fonts", "simsun.ttc"),
+        ]
+    else:
+        candidates = [
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        ]
+    for path in candidates:
+        if os.path.isfile(path):
+            try:
+                return ImageFont.truetype(path, size)
+            except Exception:
+                continue
+    return ImageFont.load_default(size=size)
+
+
+def _chart_image(points, field, divisor, title, color, unit=""):
+    # Pillow's bundled font keeps offline builds independent of system CJK fonts.
+    from PIL import Image, ImageDraw
+
+    image = Image.new("RGB", (perf_slate.CHART_WIDTH, perf_slate.CHART_HEIGHT), "#ffffff")
     draw = ImageDraw.Draw(image)
-    font, heading = ImageFont.load_default(size=16), ImageFont.load_default(size=23)
-    draw.text((80, 18), title, fill="#172b4d", font=heading)
+    font = _cjk_font(14)
+    heading = _cjk_font(22)
+    small = _cjk_font(12)
     runs = _chart_runs(points, field, divisor)
     values = [value for run in runs for _, value in run]
-    # Normalise before subtraction to keep finite extreme values drawable.
-    magnitude = max([1.0] + [abs(value) for value in values])
-    low = min([0.0] + [value / magnitude for value in values])
-    high = max([1.0 / magnitude] + [value / magnitude for value in values])
-    left, top, right, bottom = 80, 65, 1160, 325
+    # Y axis: linear 0..max mapping (ensures P95/P99 reference lines align with tick labels).
+    magnitude = max([0.0] + [abs(value) for value in values]) or 1.0
+    low, high = 0.0, 1.0
+    span = high - low
+    left, top, right, bottom = 90, 60, 1160, 310
+    # --- background panel ---
+    draw.rectangle((left, top, right, bottom), fill="#fafbfd")
+    # --- X axis: time domain from valid points ---
+    ts_all = [p.get("ts") for p in points if _valid(p.get("ts"))]
+    ts_min, ts_max = (min(ts_all), max(ts_all)) if ts_all else (0, 1)
+    ts_span = ts_max - ts_min or 1.0
+    # --- grid lines + Y labels ---
     for tick in range(6):
         y = bottom - (bottom - top) * tick / 5
         value = (low + (high - low) * tick / 5) * magnitude
-        draw.line((left, y, right, y), fill="#e5eaf1")
-        draw.text((left - 10, y), f"{value:.3g}", fill="#526479", font=font, anchor="rm")
-    denominator = max(1, len(points) - 1)
-    position = lambda index, value: (
-        left + (right - left) * index / denominator,
-        bottom - (bottom - top) * (value / magnitude - low) / (high - low))
+        draw.line((left, y, right, y), fill="#e5eaf1", width=1)
+        label = f"{value:.1f}" if value < 100 else f"{value:.0f}"
+        draw.text((left - 8, y), label, fill="#526479", font=small, anchor="rm")
+    draw.text((left - 8, top - 18), unit, fill="#526479", font=small, anchor="rm")
+    # --- segment boundaries ---
+    segments = []
+    for point in points:
+        seg = point.get("segment")
+        if not segments or segments[-1][0] != seg:
+            segments.append((seg, point.get("ts")))
+    for seg, ts in segments[1:]:
+        if not _valid(ts):
+            continue
+        x = left + (right - left) * (ts - ts_min) / ts_span
+        draw.line((x, top, x, bottom), fill="#d0d5dd", width=1)
+    # --- data lines ---
+    position = lambda ts, value: (
+        left + (right - left) * (ts - ts_min) / ts_span,
+        bottom - (bottom - top) * (value / magnitude - low) / span if magnitude else bottom)
     for run in runs:
-        coordinates = [position(index, value) for index, value in run]
+        coordinates = [position(ts, value) for ts, value in run]
         if len(coordinates) > 1:
             draw.line(coordinates, fill=color, width=2)
         else:
             x, y = coordinates[0]
             draw.ellipse((x - 3, y - 3, x + 3, y + 3), fill=color)
-    for index in sorted({round(denominator * tick / 5) for tick in range(6)}):
-        if index >= len(points):
+    # --- peak annotation ---
+    if values:
+        peak = max(values)
+        peak_ts = next(ts for run in runs for ts, value in run if value == peak)
+        x, y = position(peak_ts, peak)
+        draw.ellipse((x - 5, y - 5, x + 5, y + 5), outline=color, width=2)
+        peak_label = f"峰值 {peak:.1f}" if peak < 100 else f"峰值 {peak:.0f}"
+        text_w = draw.textlength(peak_label, font=small)
+        tx = min(x + 10, right - text_w - 4)
+        ty = max(y - 20, top + 2)
+        draw.text((tx, ty), peak_label, fill="#172b4d", font=small)
+    # --- P95 / P99 reference lines (drawn after data lines & peak so they stay visible) ---
+    # Percentiles use the same sample set as the overall table (_values: value-only
+    # filter), not the chart's _chart_runs subset (which also requires valid ts/cycle),
+    # so the labels match the table exactly.
+    stats_values = _values(points, field, divisor) if points else []
+    if stats_values and magnitude:
+        p95 = _rank(stats_values, 95)
+        p99 = _rank(stats_values, 99)
+        # Draw P99 first (higher, drawn under P95 label when close).
+        y_p99 = None
+        if p99 is not None and p99 != p95:
+            y_p99 = bottom - (bottom - top) * (p99 / magnitude - low) / span
+            for x_start in range(left, right, 8):
+                draw.line((x_start, y_p99, x_start + 4, y_p99), fill="#ef4444", width=2)
+        y_p95 = bottom - (bottom - top) * (p95 / magnitude - low) / span
+        for x_start in range(left, right, 8):
+            draw.line((x_start, y_p95, x_start + 4, y_p95), fill="#f59e0b", width=2)
+        # Labels use _fmt (2-decimal) to match the overall table exactly.
+        label95 = f"P95 {_fmt(p95)}"
+        label99 = f"P99 {_fmt(p99)}" if p99 is not None else None
+        # Stack labels at top-right; avoid overlap between P95 and P99.
+        y_label95 = y_p95 - 18
+        y_label99 = y_p99 - 18 if (label99 and y_p99 is not None) else None
+        if y_label99 is not None and abs(y_label99 - y_label95) < 16:
+            y_label99 = y_label95 - 16
+        for label, y_label, color in ((label99, y_label99, "#dc2626"), (label95, y_label95, "#b45309")):
+            if label is None or y_label is None:
+                continue
+            # White halo: draw text in white offset by 1px in 4 directions, then the color on top.
+            for dx, dy in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                draw.text((right - 4 + dx, y_label + dy), label, fill="#ffffff", font=font, anchor="ra")
+            draw.text((right - 4, y_label), label, fill=color, font=font, anchor="ra")
+    # --- segment labels on X axis ---
+    for seg, ts in segments:
+        if not _valid(ts):
             continue
-        x = left + (right - left) * index / denominator
-        draw.text((x, bottom + 10), str(index + 1), fill="#526479", font=font, anchor="mt")
+        x = left + (right - left) * (ts - ts_min) / ts_span
+        draw.text((x + 4, bottom + 8), f"段{seg}", fill="#667085", font=small, anchor="lm")
+    # --- X axis time ticks ---
+    for tick in range(6):
+        ts = ts_min + ts_span * tick / 5
+        x = left + (right - left) * tick / 5
+        draw.text((x, bottom + 28), _fmt_ts(ts), fill="#526479", font=small, anchor="mt")
+    # --- title and footer ---
+    draw.text((90, 16), title, fill="#172b4d", font=heading)
     if not values:
-        draw.text((620, 190), "No valid samples", fill="#526479", font=heading, anchor="mm")
-    draw.text((620, 372), "Sample order (all segments; gaps are not connected)",
-              fill="#526479", font=font, anchor="mm")
+        draw.text((620, 185), "无有效样本", fill="#526479", font=heading, anchor="mm")
+    sample_note = "时间轴（按采集时间戳线性映射）"
+    if len(segments) > 1:
+        sample_note += f"；共{len(segments)}段，竖线为段分界"
+    if ts_all:
+        duration = (ts_max - ts_min) / 1000
+        if duration >= 60:
+            sample_note += f"；总时长 {duration / 60:.1f} 分钟"
+        else:
+            sample_note += f"；总时长 {duration:.1f} 秒"
+    draw.text((625, 372), sample_note, fill="#667085", font=small, anchor="mm")
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return dict(type="image", src=perf_slate.PNG_PREFIX + base64.b64encode(buffer.getvalue()).decode("ascii"),
@@ -174,8 +296,8 @@ def _chart_image(points, field, divisor, title, color):
 
 def _with_charts(layout, points):
     charts = [
-        _chart_image(points, "cpu_single_core", 1, "Total CPU - single-core (%)", "#2563eb"),
-        _chart_image(points, "mem_used_mb", 1024, "System used memory (GB)", "#079669"),
+        _chart_image(points, "cpu_single_core", 1, "总 CPU 占用（单核 %）", "#2563eb", "CPU %"),
+        _chart_image(points, "mem_used_mb", 1024, "整机已用内存（GB）", "#059669", "GB"),
     ]
     placeholders = {"【折线图占位】各进程 CPU 占用 + 总 CPU 折线图", "【折线图占位】内存占用折线图"}
     result, inside = [], False
@@ -231,7 +353,7 @@ def build_admission(store, session_id, template: list, output_dir: Path,
                                any(not isinstance(v, str) or v not in _SCENES for v in scenes.values())):
         raise ValueError("scenes可省略；给出时每段必须是background/foreground/unknown")
     names = [entry["name"] for entry in REQUIRED_PROCESSES]
-    layout = perf_slate.validate_template(deepcopy(template), required_names=names)
+    layout = perf_slate.validate_template(deepcopy(template))
     options = {} if dates is None else {"dates": dates}
     data = build_report_data(store, session_id, include_full_system=True, **options)
     segments = {s["segment"] for s in data["systems"]}
@@ -239,9 +361,6 @@ def build_admission(store, session_id, template: list, output_dir: Path,
         raise ValueError("scenes包含未观测的segment，不允许额外段")
     if [r["name"] for r in data["required"]] != names:
         raise ValueError("报告可靠匹配清单版本不符")
-    for name in names:
-        if layout.process_row(name) is None:
-            raise ValueError("模板缺少进程行：" + name)
     schema = data["full_cycle_schema"]
     if not {"cpu1c", "rss_kb", "cycle", "ts"}.issubset(schema):
         raise ValueError("全量进程周期schema缺少必要字段")
@@ -285,12 +404,29 @@ def build_admission(store, session_id, template: list, output_dir: Path,
         perf_slate.write_row(row, [_fmt(_rank(values, q)) for q in (95, 99)], 1)
         warnings.append(f"系统{field}有效样本 {len(values)}/{len(full)}。")
     by_id = {p["id"]: p for p in data["processes"]}
+    required_by_name = {r["name"]: r for r in data["required"]}
+    # Index all processes by name per segment for template rows that are not
+    # in the 81-process required list (e.g. legacy names kept in the template).
+    processes_by_segment = {}
+    for p in data["processes"]:
+        processes_by_segment.setdefault(p["segment"], {})[p["name"]] = p
     matched = []
     for required in data["required"]:
-        processes = [by_id[pid] for pid in required["matches"]]
+        # dp_only processes are filtered from the payload; skip missing ids.
+        processes = [by_id[pid] for pid in required["matches"] if pid in by_id]
         matched.append(processes)
-        row = layout.process_row(required["name"])
-        source = EXCEL_BUDGETS[required["excel_row"]]
+    for name in layout.names:
+        row = layout.process_row(name)
+        required = required_by_name.get(name)
+        if required is not None:
+            processes = [by_id[pid] for pid in required["matches"] if pid in by_id]
+            source = required.get("budgets") or {}
+        else:
+            # Template-only row (not in the 81-process list): find matching
+            # processes across all segments by exact name.
+            processes = [processes_by_segment[s][name] for s in sorted(processes_by_segment)
+                         if name in processes_by_segment[s]]
+            source = {}
         # Columns 4 and 5 transcribe Excel verbatim, but never overwrite a cell a
         # human already filled in the template.
         cells = perf_slate.cells_of(row)
@@ -306,7 +442,9 @@ def build_admission(store, session_id, template: list, output_dir: Path,
         for scene, offset, requirement, columns in (
                 ("background", perf_slate.BACKGROUND_OFFSET, "E", "FGHIJKL"),
                 ("foreground", perf_slate.FOREGROUND_OFFSET, "D", "MNOPQRS")):
-            applicable = source.get(requirement) == "Y"
+            # Template-only rows (no Excel budget) fill both sides with measured
+            # values; the requirement flags are empty so neither side is excluded.
+            applicable = source.get(requirement) == "Y" if source else True
             values = statistics[scene] if applicable else [None] * len(perf_slate.METRICS)
             texts = [_fmt(value) for value in values] if applicable or not has_data else ["-"] * len(values)
             colors = []
@@ -328,7 +466,8 @@ def build_admission(store, session_id, template: list, output_dir: Path,
         warnings.append("未可靠采集：" + "、".join(missing))
 
     warnings.append("5.1趋势图依次为总CPU（单核%，可超过100%）和整机已用内存（MB÷1024，GB）；"
-                    "横轴为跨段全量系统样本顺序，非等间隔时间轴；缺值、缺周期、时间不递增及段间断线，不补零。")
+                    "横轴为采集时间戳（HH:MM:SS），按时间线性映射；缺值、缺周期、时间不递增及段间断线，不补零；"
+                    "橙色虚线为P95参考，圆圈标注峰值。")
     if dates is not None:
         warnings.insert(0, data["session"]["date_selection_note"])
     blocks = _with_charts(layout, full) + perf_slate.note_blocks(warnings)

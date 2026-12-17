@@ -11,3 +11,11 @@
 - [报告悬浮卡片随进程内容自适应高度](feedback_tooltip_content_height.md) — 用户要求悬浮信息完整展示，卡片随内容增高，避免固定高度截断进程信息
 
 - [离线报告仅按实测有效值统一统计](feedback_measured_statistics.md) — 用户要求关注进程与全进程等视图同口径，缺失不补零，实测零值保留
+
+- [峰值悬浮显示变化和无前值进程](feedback_peak_positive_delta.md) — 用户确认峰值悬浮显示上升、下降及无可比前值进程，仅隐藏零增量，并移除两段悬浮提示
+
+- [悬浮卡片跟随鼠标并允许移入](feedback_tooltip_follow_pointer.md) — 用户否定固定右上角，要求卡片出现在鼠标附近且便于移入查看
+
+- [峰值突降需独立阈值与上涨同口径](feedback_peak_drop_threshold.md) — 突降事件需峰顶到谷底降幅达 drop_threshold(默认20)才计，fall_tolerance 仅确认分界，不再单独触发突降
+
+- [删除操作不使用排他维护锁](feedback_delete_lock_free.md) — delete_many 改为普通连接+import_lock 串行化，不再因并发读 409；reclaim_space 保留排他锁

@@ -12,10 +12,28 @@ from perf_report_data import _progress_reporter, build_report_data
 from perf_report_ui import CSS, JS, REPORT_CSP, render_document
 
 # Bump when Python report/statistics semantics change; assets/CSP invalidate automatically.
-REPORT_CACHE_VERSION = "34:" + hashlib.sha256(
+REPORT_CACHE_VERSION = "45:" + hashlib.sha256(
     (CSS + "\0" + JS + "\0" + REPORT_CSP).encode("utf-8")).hexdigest()
 # Bounded process-wide locks also coalesce requests through separate Store instances.
 _REPORT_LOCKS = tuple(threading.Lock() for _ in range(64))
+
+# Marker embedded in cached HTML so staleness can be detected without a version bump.
+_SHEET_REV_META = '<meta name="sheet-rev" content="'
+
+
+def esc_attr(value):
+    """Escape a string for safe embedding in an HTML attribute."""
+    return str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;")
+
+
+def _cached_sheet_rev(document):
+    """Extract the sheet revision stamped into a cached report, or '' if absent."""
+    idx = document.find(_SHEET_REV_META)
+    if idx < 0:
+        return ""
+    start = idx + len(_SHEET_REV_META)
+    end = document.find('"', start)
+    return document[start:end] if end > start else ""
 
 
 def timestamp(value, *, local=False):
@@ -37,6 +55,8 @@ def render_report(store, session_id, progress=None, cancelled=None, *, style="de
     table = "report_compact_cache" if style == "compact" else "report_cache"
     version = REPORT_CACHE_VERSION + ":" + perf_report_compact.CACHE_VERSION if style == "compact" else REPORT_CACHE_VERSION
     renderer = perf_report_compact.render_document if style == "compact" else render_document
+    from perf_report_data import _current_sheet_revision
+    sheet_rev = _current_sheet_revision()
     report = _progress_reporter(progress, cancelled)
     key = (str(store.path.resolve()), session_id)
     lock = _REPORT_LOCKS[hash(key) % len(_REPORT_LOCKS)]
@@ -74,8 +94,11 @@ def render_report(store, session_id, progress=None, cancelled=None, *, style="de
             except (zlib.error, UnicodeDecodeError):
                 pass  # Interrupted/corrupt data is rebuilt, never served as a report.
             else:
-                report("complete")
-                return document
+                # Invalidate only when the JoySpace process list actually changed,
+                # so untouched sessions keep their cached HTML.
+                if _cached_sheet_rev(document) == sheet_rev:
+                    report("complete")
+                    return document
         if is_qnx:
             data = perf_qnx_report.build_report_data(store, session_id, progress=progress, cancelled=cancelled, **options)
             document = perf_qnx_report.render_document(data, style=style, progress=progress, cancelled=cancelled)
@@ -85,8 +108,11 @@ def render_report(store, session_id, progress=None, cancelled=None, *, style="de
                                      cancelled=cancelled, include_full_system=True, **options)
             report("render")
             document = renderer(data)
+        # Stamp the sheet revision so future cache hits can detect staleness.
+        document = document.replace(
+            "</head>", f'<meta name="sheet-rev" content="{esc_attr(sheet_rev)}"></head>', 1)
         report("compress")
-        compressed = zlib.compress(document.encode("utf-8"))
+        compressed = zlib.compress(document.encode("utf-8"), 1)
         report("save")
         with store.connect() as db:
             # One atomic replacement, guarded against concurrent session deletion.

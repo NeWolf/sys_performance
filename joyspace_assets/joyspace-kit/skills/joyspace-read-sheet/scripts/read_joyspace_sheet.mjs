@@ -115,6 +115,7 @@ async function fetchBasic() {
     teamId: j.data.team_id || "",
     folderId: j.data.folder_id || "",
     pageType: j.data.page_type,
+    updatedAt: j.data.updated_at || "",
   };
 }
 
@@ -221,6 +222,7 @@ async function parseWorkbook(buf) {
     title: basic.title,
     teamId: basic.teamId,
     folderId: basic.folderId,
+    updatedAt: basic.updatedAt,
     sheetsUrl: `https://joyspace.jd.com/sheets/${pageId}`,
     sheets,
   };

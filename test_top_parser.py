@@ -576,8 +576,9 @@ class TopStoreTests(ReportAssertions, unittest.TestCase):
         self.assertIsNone(full[2]["cpu"])
         self.assertEqual(full[2]["cpu1c"], 160)
         self.assert_lines(self.report_lines(system["series"]["points"], "cpu_total"), 4, 2)
-        self.assert_lines(self.report_lines(process["series"]["points"], "cpu1c"), 5, 3)
-        self.assert_lines(self.report_lines(process["series"]["points"], "cpu"), 4, 2)
+        # series.points is dropped for processes with full_cycles; verify from full_cycles.
+        self.assert_lines(self.report_lines(full, "cpu1c", mark_runs=True), 5, 3)
+        self.assert_lines(self.report_lines(full, "cpu", mark_runs=True), 4, 2)
 
     def test_unsuffixed_memory_import_and_report(self):
         from perf_report import render_report
@@ -669,6 +670,8 @@ class TopStoreTests(ReportAssertions, unittest.TestCase):
                                "WHERE session=? AND cycle=1", ("$." + field, sid))
                     db.execute("UPDATE records SET data=json_remove(data,?) "
                                "WHERE session=? AND cycle=2", ("$." + field, sid))
+                    # Fixture mutation bypasses immutable imports: invalidate prior data cache.
+                    db.execute("DELETE FROM report_data_cache WHERE session=?", (sid,))
                 system = build_report_data(self.store, sid)["systems"][0]
                 self.assertEqual([p[field] for p in system["series"]["points"]], [0, None])
                 self.assert_metric(system["metrics"][field], 1, [0] * 5)
@@ -750,7 +753,8 @@ class TopStoreTests(ReportAssertions, unittest.TestCase):
             self.assert_metric(metrics[field], 100, [1, 50.5, 95, 99, 100])
         self.assert_metric(process["active"]["metrics"]["cpu1c"], 100, [1, 50.5, 95, 99, 100])
         self.assertEqual(len(process["full_cycles"]), 100)
-        self.assert_lines(self.report_lines(process["series"]["points"], "cpu1c"), 100, 99)
+        full = [dict(zip(payload["full_cycle_schema"], row)) for row in process["full_cycles"]]
+        self.assert_lines(self.report_lines(full, "cpu1c", mark_runs=True), 100, 99)
 
 
 if __name__ == "__main__":

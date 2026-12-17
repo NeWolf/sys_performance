@@ -1,6 +1,6 @@
 """Shared metric semantics; identifiers and categories are not numeric measures."""
 import math
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, localcontext
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from perf_parser import SCHEMAS
 
@@ -17,13 +17,14 @@ def _decimal(value):
         return None
 
 
+_HALF_UP_2DP = Decimal("0.01")
+
+
 def _rounded(value):
     if value is None:
         return None
     try:
-        with localcontext() as context:
-            context.prec = 400
-            result = float(value.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+        result = float(value.quantize(_HALF_UP_2DP, rounding=ROUND_HALF_UP))
         return (result or 0.0) if math.isfinite(result) else None
     except (InvalidOperation, OverflowError):
         return None
@@ -31,35 +32,43 @@ def _rounded(value):
 
 def round_metric(value):
     """Decimal HALF_UP, symmetric about zero; missing/nonfinite stays missing."""
-    return _rounded(_decimal(value))
+    if type(value) not in (int, float):
+        return None
+    try:
+        if not math.isfinite(value):
+            return None
+        # Fast path: values already at ≤2 decimal places round to themselves
+        # under any rounding mode. round(v, 2) returns v exactly when no third
+        # decimal exists, avoiding Decimal overhead for ~50% of inputs.
+        rounded = round(value, 2)
+        if value == rounded and abs(value) < 1e15:
+            return float(rounded) or 0.0
+        result = float(Decimal(str(value)).quantize(_HALF_UP_2DP, rounding=ROUND_HALF_UP))
+        return (result or 0.0) if math.isfinite(result) else None
+    except (InvalidOperation, OverflowError, ValueError):
+        return None
 
 
 def scale_metric(value, multiplier=1, divisor=1):
     values = [round_metric(v) for v in (value, multiplier, divisor)]
     if any(v is None for v in values) or not values[2]:
         return None
-    with localcontext() as context:
-        context.prec = 400
-        a, b, c = (Decimal(str(v)) for v in values)
-        return _rounded(a * b / c)
+    a, b, c = (Decimal(str(v)) for v in values)
+    return _rounded(a * b / c)
 
 
 def subtract_metric(target, baseline):
     target, baseline = round_metric(target), round_metric(baseline)
     if target is None or baseline is None:
         return None
-    with localcontext() as context:
-        context.prec = 400
-        return _rounded(Decimal(str(target)) - Decimal(str(baseline)))
+    return _rounded(Decimal(str(target)) - Decimal(str(baseline)))
 
 
 def sum_metrics(values):
     values = [round_metric(v) for v in values]
     if not values or any(v is None for v in values):
         return None
-    with localcontext() as context:
-        context.prec = 400
-        return _rounded(sum((Decimal(str(v)) for v in values), Decimal(0)))
+    return _rounded(sum((Decimal(str(v)) for v in values), Decimal(0)))
 
 
 class MetricSum:
@@ -70,9 +79,7 @@ class MetricSum:
     def step(self, value):
         value = round_metric(value)
         if value is not None:
-            with localcontext() as context:
-                context.prec = 400
-                self.total += Decimal(str(value))
+            self.total += Decimal(str(value))
             self.count += 1
 
     def finalize(self):
@@ -81,9 +88,9 @@ class MetricSum:
 
 class MetricAverage(MetricSum):
     def finalize(self):
-        with localcontext() as context:
-            context.prec = 400
-            return _rounded(self.total / self.count) if self.count else None
+        if not self.count:
+            return None
+        return _rounded(self.total / self.count)
 
 
 def register_metric_sql(db):

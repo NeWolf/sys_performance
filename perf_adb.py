@@ -256,6 +256,20 @@ class AdbController:
         # Validate each basename before it can enter any device command.
         return sorted(name for name in listing.splitlines() if LOG_NAME_PATTERN.fullmatch(name))
 
+    def _delete_log_files(self, serial, root):
+        """Remove every performance log from the device. Caller holds the device lock.
+
+        Only validated performance-log basenames are targeted, never caller paths or
+        directories. Raises AdbError when any log survives the deletion attempt.
+        """
+        names = self._log_names(serial, root)
+        for offset in range(0, len(names), 100):
+            paths = " ".join(shlex.quote(PERF_DIR + "/" + name)
+                             for name in names[offset:offset + 100])
+            self.shell(serial, "rm -f -- " + paths, root)
+        if self._log_names(serial, root):
+            raise AdbError("设备仍有未删除的性能日志，请检查权限后重试", 502)
+
     def delete_logs(self, serial):
         with self.device(serial):
             root = self.root_mode(serial)
@@ -263,48 +277,50 @@ class AdbController:
             self._stop(serial, root)
             if self.properties(serial)["test"] != "0" or self.pids(serial, root):
                 raise AdbError("采集未确认停止，未删除设备日志，请刷新状态后重试", 409)
-            # Only validated performance-log basenames, never caller paths or directories.
             try:
-                names = self._log_names(serial, root)
-                for offset in range(0, len(names), 100):
-                    paths = " ".join(shlex.quote(PERF_DIR + "/" + name)
-                                     for name in names[offset:offset + 100])
-                    self.shell(serial, "rm -f -- " + paths, root)
-                if self._log_names(serial, root):
-                    raise AdbError("设备仍有未删除的性能日志，请检查权限后重试", 502)
+                self._delete_log_files(serial, root)
             except AdbError as exc:
                 raise AdbError("采集已停止；日志删除未完成，可能已部分删除：" + str(exc), exc.status) from exc
             self.capture_times.pop(serial, None)
             return self.snapshot(serial, root)
 
+    def _pull_files(self, serial, root):
+        """Stop any running capture, then copy every performance log into a fresh local folder.
+
+        Caller holds the device lock throughout; nothing is imported or analysed here,
+        so low-spec hosts can archive device logs without blocking on analysis.
+        """
+        if self.properties(serial)["test"] != "0" or self.pids(serial, root):
+            self._stop(serial, root)
+        if self.properties(serial)["test"] != "0" or self.pids(serial, root):
+            raise AdbError("采集未确认停止，未拉取日志，请刷新状态后重试", 409)
+        folder = self.archive / uuid.uuid4().hex
+        folder.mkdir(parents=True)
+        paths = []
+        with span("adb.transfer", files=0, bytes=0) as transfer:
+            for name in self._log_names(serial, root):
+                remote = PERF_DIR + "/" + name
+                exists = self.shell(serial, f'if [ -f {remote} ]; then echo yes; fi', root)
+                if exists != "yes":
+                    continue
+                path = folder / name
+                with path.open("wb") as output:
+                    self.shell(serial, f"head -c {MAX_FILE_BYTES + 1} {remote}", root, output)
+                size = path.stat().st_size
+                transfer["bytes"] += size
+                transfer["files"] += 1
+                if size > MAX_FILE_BYTES:
+                    raise AdbError("设备日志超过单文件 1 GB 限制；本次拉取已中止", 413)
+                paths.append(path)
+        if not paths:
+            raise AdbError("设备没有可拉取的性能日志")
+        return folder, paths
+
     @measured("adb.pull")
     def pull(self, serial, store, title=""):
         with self.device(serial) as device:
             root = self.root_mode(serial)
-            if self.properties(serial)["test"] != "0" or self.pids(serial, root):
-                self._stop(serial, root)
-            if self.properties(serial)["test"] != "0" or self.pids(serial, root):
-                raise AdbError("采集未确认停止，未拉取日志，请刷新状态后重试", 409)
-            folder = self.archive / uuid.uuid4().hex
-            folder.mkdir(parents=True)
-            paths = []
-            with span("adb.transfer", files=0, bytes=0) as transfer:
-                for name in self._log_names(serial, root):
-                    remote = PERF_DIR + "/" + name
-                    exists = self.shell(serial, f'if [ -f {remote} ]; then echo yes; fi', root)
-                    if exists != "yes":
-                        continue
-                    path = folder / name
-                    with path.open("wb") as output:
-                        self.shell(serial, f"head -c {MAX_FILE_BYTES + 1} {remote}", root, output)
-                    size = path.stat().st_size
-                    transfer["bytes"] += size
-                    transfer["files"] += 1
-                    if size > MAX_FILE_BYTES:
-                        raise AdbError("设备日志超过单文件 1 GB 限制；本次未导入", 413)
-                    paths.append(path)
-            if not paths:
-                raise AdbError("设备没有可拉取的性能日志")
+            folder, paths = self._pull_files(serial, root)
             with ExitStack() as stack:
                 sources = [(path.name, stack.enter_context(path.open("rb"))) for path in paths]
                 for _, stream in sources:
@@ -314,3 +330,21 @@ class AdbController:
                                             device_name=device.get("model") or serial,
                                             started_at=started * 1000 if started is not None else None)
             return dict(result, archive=str(folder), files=[path.name for path in paths])
+
+    @measured("adb.pull_delete")
+    def pull_and_delete(self, serial):
+        """Archive device logs locally without analysis, then delete them on the device.
+
+        Analysis is skipped so low-spec hosts are not blocked; the local archive stays
+        available for later import. Device logs are deleted only after a confirmed pull.
+        """
+        with self.device(serial):
+            root = self.root_mode(serial)
+            folder, paths = self._pull_files(serial, root)
+            try:
+                self._delete_log_files(serial, root)
+            except AdbError as exc:
+                raise AdbError("日志已拉取到本地；设备日志删除未完成，可能已部分删除：" + str(exc),
+                               exc.status) from exc
+            self.capture_times.pop(serial, None)
+            return {"archive": str(folder), "files": [path.name for path in paths]}

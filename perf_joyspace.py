@@ -196,6 +196,9 @@ READ_SCRIPT = "skills/joyspace-read-doc/scripts/read_joyspace_doc.js"
 IMPORT_SCRIPT = "skills/markdown-to-joyspace/scripts/import_markdown_doc.js"
 SLATE_SCRIPT = "skills/markdown-to-joyspace/scripts/import_slate_doc.mjs"
 LIST_SCRIPT = "skills/joyspace-list/scripts/list_joyspace.mjs"
+SHEET_SCRIPT = "skills/joyspace-read-sheet/scripts/read_joyspace_sheet.mjs"
+PROCESS_SHEET_URL = "https://joyspace.jd.com/sheets/F3w6YLO1OSknUuaIp0Sg"
+PROCESS_SHEET_CACHE = "data/process_sheet_cache.json"
 PAGE_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?")
 MARKDOWN_PAGE = 13
@@ -225,6 +228,7 @@ def _runtime():
     root = _root()
     skill = root / "joyspace_assets/joyspace-kit"
     for name in ("SKILL.md", READ_SCRIPT, IMPORT_SCRIPT, SLATE_SCRIPT, LIST_SCRIPT,
+                SHEET_SCRIPT,
                 "skills/markdown-to-joyspace/scripts/chart_browser.mjs",
                 "skills/shared-auth.mjs", "skills/safe-diagnostics.mjs",
                 "skills/hioffice-auth/scripts/hioffice-auth.mjs"):
@@ -796,3 +800,146 @@ def publish_slate(file_path, title, placement="personal", parent_page=None, *, e
         return _recover(title.strip())
     # Do not forward arbitrary links, authentication metadata or local paths.
     return {"pageId": page_id, "link": "https://joyspace.jd.com/pages/" + page_id, "verified": True}
+
+
+def _parse_process_sheet(data):
+    """Parse the JoySpace sheet JSON into a list of process dicts.
+
+    Skips header rows (模块/作用/进程), empty separator rows, and the 合计 row.
+    Merged cells leave the module column empty for continuation rows; the last
+    seen module label is inherited so those rows are not dropped.
+    Returns a list of {excel_row, module, business, name, budgets} dicts where
+    budgets maps Excel column letters (D–S) to their standard values.
+    """
+    # Excel column letters for indices 3..18 (D..S).
+    budget_columns = ("D", "E", "F", "G", "H", "I", "J", "K", "L",
+                      "M", "N", "O", "P", "Q", "R", "S")
+
+    def _budget_value(cell):
+        """Normalize a budget cell: numbers stay, strings stay, null → None."""
+        if cell is None:
+            return None
+        if isinstance(cell, (int, float)) and not isinstance(cell, bool):
+            return cell
+        if isinstance(cell, str):
+            cell = cell.strip()
+            return cell if cell else None
+        return None
+
+    if not isinstance(data, dict) or not isinstance(data.get("sheets"), list):
+        raise ValueError("invalid sheet data")
+    known_modules = {"应用服务", "德赛西威", "奇瑞", "系统服务"}
+    for sheet in data["sheets"]:
+        if not isinstance(sheet, dict) or not isinstance(sheet.get("rows"), list):
+            continue
+        processes = []
+        current_module = ""
+        for index, row in enumerate(sheet["rows"]):
+            excel_row = index + 1
+            if not isinstance(row, list) or len(row) < 3:
+                continue
+            module, business, name = row[0], row[1], row[2]
+            if not (isinstance(name, str) and name.strip()):
+                continue
+            name = name.strip()
+            module = module.strip() if isinstance(module, str) else ""
+            business = business.strip() if isinstance(business, str) else ""
+            # Skip header rows and the totals row.
+            if name.startswith("进程") or module == "模块":
+                continue
+            if module == "合计" or name == "合计":
+                continue
+            # Track the current section so merged-cell rows inherit the module.
+            if module in known_modules:
+                current_module = module
+            # Only accept rows whose module (explicit or inherited) is one of
+            # the known section labels; this drops title/description rows.
+            effective_module = module if module in known_modules else current_module
+            if effective_module not in known_modules:
+                continue
+            budgets = {col: _budget_value(row[i]) if i < len(row) else None
+                       for i, col in enumerate(budget_columns, start=3)}
+            processes.append({"excel_row": excel_row, "module": effective_module,
+                              "business": business, "name": name,
+                              "budgets": budgets})
+        if processes:
+            return processes
+    raise ValueError("no process rows found in sheet")
+
+
+def _sheet_updated_at(data):
+    """Extract the JoySpace page updated_at timestamp from sheet JSON."""
+    if isinstance(data, dict):
+        updated = data.get("updatedAt") or data.get("updated_at")
+        if isinstance(updated, str) and updated.strip():
+            return updated.strip()
+    return ""
+
+
+def _process_sheet_cache_path():
+    return _root() / PROCESS_SHEET_CACHE
+
+
+def _load_process_sheet_cache():
+    """Load the bundled/local process sheet cache; return None if unavailable."""
+    try:
+        path = _process_sheet_cache_path()
+        with open(path, "rb") as stream:
+            data = json.loads(stream.read().decode("utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("processes"), list):
+            return data
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return None
+
+
+def _save_process_sheet_cache(processes, updated_at=""):
+    """Write the process sheet cache atomically next to the application."""
+    try:
+        import tempfile as _tempfile
+        path = _process_sheet_cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        content = json.dumps({"processes": processes, "source": PROCESS_SHEET_URL,
+                              "updated_at": updated_at},
+                             ensure_ascii=False, indent=2).encode("utf-8")
+        fd, tmp = _tempfile.mkstemp(dir=str(path.parent), prefix=".process_sheet_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        pass
+
+
+def read_process_sheet(refresh=False):
+    """Read the required-process list from JoySpace, with local cache fallback.
+
+    Tries the remote sheet first (unless refresh=False and cache exists and
+    the remote is unreachable). On success with changed content, updates the
+    local cache. On failure, falls back to the bundled cache.
+    Returns a list of {excel_row, module, business, name} dicts.
+    """
+    cache = _load_process_sheet_cache() if not refresh else None
+    try:
+        node, skill = _check_runtime()
+        data = _invoke(node, [str(skill / SHEET_SCRIPT), "--url", PROCESS_SHEET_URL],
+                       skill, timeout=90)
+        processes = _parse_process_sheet(data)
+        if not processes:
+            raise ValueError("empty process list")
+        updated_at = _sheet_updated_at(data)
+        # Update cache only when content changed.
+        cached_list = cache.get("processes") if cache else None
+        if cached_list != processes:
+            _save_process_sheet_cache(processes, updated_at)
+        return processes
+    except (JoySpaceError, ValueError):
+        if cache and isinstance(cache.get("processes"), list) and cache["processes"]:
+            return cache["processes"]
+        raise JoySpaceError("无法读取关注进程表格，且本地缓存不可用。请检查内网连接和 HiOffice 登录状态。") from None

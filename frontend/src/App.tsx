@@ -74,7 +74,7 @@ function Workspace() {
     ? selected : visibleSessions[0]?.id ?? null
   const active = visibleSessions.find((session) => session.id === activeId)
   const isQnx = active?.summary.source_format === 'qnx'
-  const reportDates = useReportDates(activeId, revision)
+  const reportDates = useReportDates(activeId)
   // 首次列表就绪时固定选择；刷新期间保留当前会话，不通过 effect 追加渲染。
   if (selected !== activeId) setSelected(activeId)
   const [files, setFiles] = useState<File[]>([])
@@ -158,7 +158,7 @@ function Workspace() {
       const result: { id: string; source_count: number } = await response.json()
       if (signal.aborted) return
       onImported(result.id)
-      setNotice(`已将 ${result.source_count} 个会话合并为新会话，原会话保留。各采集段独立，重叠时间点未去重。`)
+      setNotice(`已将 ${result.source_count} 个会话合并为新会话，原会话保留。报告中作为同一会话展示，采集间隔在图表上标注。`)
       succeeded = true
     })
     return succeeded

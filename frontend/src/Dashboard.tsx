@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { assertReportPath, reportQuery } from './ReportDates'
 import type { ReportDateScope } from './ReportDates'
-import { formatNumber, formatTime, sessionPath, useResource, useAnalysisStream, apiResponse } from './api'
+import { formatNumber, formatTime, sessionPath, useResource, useAnalysisStream, apiResponse, api } from './api'
 import { AnalysisProgress } from './Progress'
 import type { Overview } from './api'
 import { Groups } from './Groups'
@@ -46,7 +46,7 @@ function Analysis({ data, disabled, view, reportStyle, reportDates }: { data: Ov
         ))}
       </nav>
       <ViewPanel active={view === 'report' && reportTab === 'groups'}>
-        <Groups sourceFormat={data.summary.source_format} id={data.id} segment={segment} onSegment={setSegment} disabled={disabled} settingsRevision={reportRevision} />
+        <Groups sourceFormat={data.summary.source_format} id={data.id} segment={segment} onSegment={setSegment} disabled={disabled} settingsRevision={reportRevision} merged={Boolean(data.summary.merge_sources?.length)} />
       </ViewPanel>
       <ViewPanel active={view === 'report' && reportTab === 'content'}>
         <ReportConfig id={data.id} disabled={disabled} onSaved={() => setReportRevision((value) => value + 1)} />
@@ -77,6 +77,7 @@ function releaseReport(url: string) {
 function InteractiveReport({ id, name, segments, disabled, reportStyle, isQnx, reportDates }: { id: string; name: string; segments: Overview['segments']; disabled: boolean; reportStyle: ReportStyle; isQnx: boolean; reportDates: ReportDateScope }) {
   const [revision, setRevision] = useState(0)
   const [expanded, setExpanded] = useState(false)
+  const frameRef = useRef<HTMLIFrameElement>(null)
   const query = reportDates.canGenerate ? reportQuery(reportStyle, reportDates.data?.dates.length ? reportDates.selected : undefined) : ''
   const expected = `${sessionPath(id)}/report${query}`
   const resolve = useCallback((path: string, signal: AbortSignal) => loadReport(path, signal, expected), [expected])
@@ -87,6 +88,36 @@ function InteractiveReport({ id, name, segments, disabled, reportStyle, isQnx, r
     window.addEventListener('keydown', close)
     return () => window.removeEventListener('keydown', close)
   }, [expanded])
+  // When toggling fullscreen the CSS class changes the iframe size, but the
+  // iframe may not fire a native resize for that. Notify the report so its
+  // charts can re-fit after the new layout settles.
+  useEffect(() => {
+    if (!result.data) return
+    const notify = () => frameRef.current?.contentWindow?.postMessage({ type: 'report-resize' }, '*')
+    const raf = requestAnimationFrame(() => requestAnimationFrame(notify))
+    return () => cancelAnimationFrame(raf)
+  }, [expanded, result.data])
+  useEffect(() => {
+    function handleMessage(event: MessageEvent) {
+      if (event.source !== frameRef.current?.contentWindow) return
+      if (!event.data || event.data.type !== 'session-note-save') return
+      const note = typeof event.data.note === 'string' ? event.data.note : ''
+      if (note.length > 4000) {
+        frameRef.current?.contentWindow?.postMessage({ type: 'session-note-error', error: '备注超过 4000 字限制' }, '*')
+        return
+      }
+      void api<{ note: string }>(`${sessionPath(id)}/note`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ note }),
+      }).then(
+        () => frameRef.current?.contentWindow?.postMessage({ type: 'session-note-saved', note }, '*'),
+        () => frameRef.current?.contentWindow?.postMessage({ type: 'session-note-error', error: '保存失败，请重试' }, '*'),
+      )
+    }
+    window.addEventListener('message', handleMessage)
+    return () => window.removeEventListener('message', handleMessage)
+  }, [id])
   function reload() {
     if (!window.confirm(isQnx ? '确认重新加载 QNX 静态分析报告？' : '重新加载将清空报告内的搜索、曲线选择与合并结果，是否继续？')) return
     setRevision((value) => value + 1)
@@ -105,7 +136,7 @@ function InteractiveReport({ id, name, segments, disabled, reportStyle, isQnx, r
     {result.cancelled && <div className="banner info" role="status">分析已取消 · 已用时 {result.elapsed} 秒<button disabled={disabled} onClick={() => setRevision((value) => value + 1)}>重试</button></div>}
     {result.error && <div className="banner error" role="alert">{result.error} · 已用时 {result.elapsed} 秒<button disabled={disabled} onClick={() => setRevision((value) => value + 1)}>重试</button></div>}
     {/* 保留报告自身 CSP；不授予同源、弹窗、下载或顶层导航权限。 */}
-    {result.data && <iframe key={result.key} className="analysis-report-frame" title={`${name} · 性能分析`} sandbox="allow-scripts" referrerPolicy="no-referrer" src={result.data} />}
+    {result.data && <iframe key={result.key} ref={frameRef} className="analysis-report-frame" title={`${name} · 性能分析`} sandbox="allow-scripts" referrerPolicy="no-referrer" src={result.data} />}
     <p className="analysis-report-note">{result.data && `分析报告已就绪 · 已用时 ${result.elapsed} 秒。`}{isQnx ? '静态 SVG，不支持缩放；原单位保留，CPU 已是 8 核均值，不再除核数，DDR按平台口径，模块间粗时间对齐；未采集保持缺失。' : '图表缩放不改变全量统计；未采集保持缺失。'}大屏模式可用顶部按钮或 Esc 退出。</p>
   </section>
 }

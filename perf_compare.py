@@ -35,6 +35,7 @@ def _snapshot(store, session_id, segment=None, report=None, cancelled=None):
             if not db.execute("SELECT 1 FROM report_source WHERE segment=? LIMIT 1", (segment,)).fetchone():
                 raise ValueError("所选时段不存在")
             db.execute("DELETE FROM report_source WHERE segment<>?", (segment,))
+            db.execute("DELETE FROM report_parsed WHERE segment<>?", (segment,))
         report("timeline")
         axes = defaultdict(list)
         for row in db.execute("SELECT segment,cycle,MIN(ts),MAX(ts) FROM report_source GROUP BY segment,cycle ORDER BY segment,cycle"):
@@ -78,7 +79,7 @@ def _snapshot(store, session_id, segment=None, report=None, cancelled=None):
         processed = 0
         db.execute("CREATE TEMP TABLE compare_io(segment INTEGER,cycle INTEGER,field TEXT,value REAL)")
         processes = {}
-        cursor = db.execute("SELECT * FROM report_source WHERE kind IN ('P','DP') ORDER BY segment,name,cycle,id")
+        cursor = db.execute("SELECT * FROM report_parsed WHERE kind IN ('P','DP') ORDER BY segment,name,cycle,id")
         for (part, name), rows in itertools.groupby(cursor, key=lambda row: (row["segment"], row["name"])):
             if name not in processes:
                 processes[name] = dict(scope="p" + str(len(processes)), name=name, pids=set(),
@@ -87,7 +88,7 @@ def _snapshot(store, session_id, segment=None, report=None, cancelled=None):
             previous = None
             for cycle, members in itertools.groupby(rows, key=lambda row: row["cycle"]):
                 members = list(members)
-                process["formats"].update(json.loads(row["data"]).get("source_format", "sysmonitor")
+                process["formats"].update(row["f_source_format"] or "sysmonitor"
                             for row in members if row["kind"] == "P")
                 full, values = _process_cycle(members)
                 process["pids"].update(pid for pid in full[9] if pid is not None)

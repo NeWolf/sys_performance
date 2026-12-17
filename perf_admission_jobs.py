@@ -162,6 +162,10 @@ def _generation_error(stage, exc):
     hint = labels[stage]
     if stage == "template" and isinstance(exc, JoySpaceError) and str(exc) in runtime_errors:
         hint = "读取 JoySpace 模板失败：" + str(exc)
+    if stage == "build" and isinstance(exc, perf_slate.SlateError):
+        # SlateError messages are fixed literals defined in perf_slate.py
+        # (template structure issues), safe to forward verbatim.
+        hint = "构建报告失败：" + str(exc)
     code = _generation_code(stage, exc)
     return (f"草稿生成失败：{hint}诊断：{code}。"
             "此草稿不可重试；排除问题后可新建草稿。")

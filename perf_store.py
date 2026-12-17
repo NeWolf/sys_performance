@@ -58,7 +58,7 @@ def capture_naming(method="本地导入", device_name="", started_at=None, first
 
 
 def _metric_point(raw, extra_metrics=()):
-    point = json.loads(raw)
+    point = json.loads(raw) if isinstance(raw, str) else dict(raw)
     for field in (*_SAMPLE_METRICS, *extra_metrics):
         if field in point:
             point[field] = round_metric(point[field])
@@ -147,6 +147,7 @@ class Store(StorageMixin, GroupStore):
                 CREATE INDEX IF NOT EXISTS records_series ON records(session, kind, id);
                 CREATE INDEX IF NOT EXISTS records_process ON records(session, pid, kind);
                 CREATE INDEX IF NOT EXISTS records_group_scope ON records(session, segment, cycle);
+                CREATE INDEX IF NOT EXISTS records_session_ts ON records(session, ts);
                 CREATE TABLE IF NOT EXISTS process_groups (
                     session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     id TEXT NOT NULL, config TEXT NOT NULL, PRIMARY KEY(session, id)
@@ -154,6 +155,11 @@ class Store(StorageMixin, GroupStore):
                 CREATE TABLE IF NOT EXISTS report_settings (
                     session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
                     config TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS session_notes (
+                    session TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                    note TEXT NOT NULL DEFAULT '',
+                    updated_at INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS report_cache (
                     session TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
@@ -166,6 +172,12 @@ class Store(StorageMixin, GroupStore):
                 CREATE TABLE IF NOT EXISTS analysis_cache (
                     session TEXT REFERENCES sessions(id) ON DELETE CASCADE,
                     scope TEXT, result TEXT NOT NULL, PRIMARY KEY(session, scope)
+                );
+                CREATE TABLE IF NOT EXISTS report_data_cache (
+                    session TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+                    dates TEXT, full INTEGER NOT NULL, version TEXT NOT NULL,
+                    payload BLOB NOT NULL,
+                    PRIMARY KEY(session, dates, full)
                 );
                 CREATE TABLE IF NOT EXISTS process_rss_rank_v1 (
                     session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
@@ -241,6 +253,7 @@ class Store(StorageMixin, GroupStore):
         if db.execute("SELECT 1 FROM store_migrations WHERE name=?", (migration,)).fetchone():
             return
         for table in ("analysis_cache", "report_cache", "report_compact_cache",
+                      "report_data_cache",
                       "process_rank_v3", "process_rank_ready_v3",
                       "process_name_rank_v2", "process_name_ready_v2",
                       "process_rss_rank_v1", "process_rss_ready_v1"):
@@ -280,7 +293,8 @@ class Store(StorageMixin, GroupStore):
                        "'$.raw_name',COALESCE(json_extract(data,'$.raw_name'),name)) "
                        f"WHERE session=? AND kind IN ('P','DP') AND name IN "
                        f"(SELECT name FROM {mapping} WHERE session=?)", (sid, sid))
-        for table in ("analysis_cache", "report_cache", "report_compact_cache", "process_rank_v3", "process_rank_ready_v3",
+        for table in ("analysis_cache", "report_cache", "report_compact_cache", "report_data_cache",
+                      "process_rank_v3", "process_rank_ready_v3",
                       "process_name_rank_v2", "process_name_ready_v2",
                       "process_rss_rank_v1", "process_rss_ready_v1"):
             db.executemany(f"DELETE FROM {table} WHERE session=?", ((sid,) for sid in affected))
@@ -373,7 +387,6 @@ class Store(StorageMixin, GroupStore):
                     raise ValueError("同一导入不能混合 Top/sysmonitor/QNX")
                 source_format = next(iter(formats), "sysmonitor")
                 detection["source_format"] = source_format
-            parser = {"top": iter_top_records, "qnx": iter_qnx_records}.get(source_format, iter_records)
             is_qnx = source_format == "qnx"
             signature = fingerprint.hexdigest()
             with self.connect(import_commit=True) as db:
@@ -403,83 +416,153 @@ class Store(StorageMixin, GroupStore):
                     session_id, "",
                     datetime.now(timezone.utc).isoformat(), signature, "{}"))
                 self._register_session_logs(db, session_id, self._stream_log_paths(sources))
-                last_ts = None
-                boot = None
-                segment = 0
-                cycle = 0
-                cycle_has_s = False
-                batch = []
-                first_ts = None
-                with span("import.parse", files=len(unique_sources), records=0, errors=0, unknown=0, samples=0) as parsing:
-                    processed = 0
-                    try:
-                        for source, stream in unique_sources:
-                            last_sample = None
-                            for record in parser(stream):
-                                processed += 1
-                                if processed % 10000 == 0:
-                                    parsing.update(records=sum(summary["counts"].values()),
-                                                   errors=summary["errors"], unknown=summary["unknown"], samples=cycle)
-                                if record.error:
-                                    summary["errors"] += 1
-                                    if len(summary["issues"]) < 100:
-                                        summary["issues"].append({"source": source, "line": record.number, "message": record.error})
-                                    continue
-                                if record.kind is None:
-                                    summary["unknown"] += 1
-                                    continue
-                                kind, data = record.kind, dict(record.data)
-                                if kind in ("P", "DP"):
-                                    normalize_process_record(data)
-                                sample = data.pop("_sample", None)
-                                new_sample = source_format == "top" and sample != last_sample
-                                last_sample = sample
-                                ts = data["ts"]
-                                changed_boot = (kind == "S" and "boot" in data and
-                                                boot is not None and data["boot"] != boot)
-                                backwards = last_ts is not None and ts < last_ts
-                                if changed_boot or backwards:
-                                    segment += 1
-                                    summary["event_count"] += 1
-                                    if len(summary["events"]) < 100:
-                                        summary["events"].append({"source": source, "line": record.number, "ts": ts,
-                                                                  "message": "设备重启" if changed_boot else "时钟回拨或数据乱序"})
-                                if is_qnx or ts != last_ts or changed_boot or backwards or new_sample:
-                                    if not is_qnx and last_ts is not None and not cycle_has_s:
-                                        summary["orphan_cycles"] += 1
-                                    cycle += 1
-                                    cycle_has_s = False
-                                if kind == "S":
-                                    boot = data.get("boot")
-                                    cycle_has_s = True
-                                    if source_format == "top":
-                                        summary["timestamp_timezones"][data["timestamp_timezone"]] += 1
-                                if first_ts is None:
-                                    first_ts = ts
-                                last_ts = ts
-                                summary["counts"][kind] += 1
-                                batch.append((session_id, segment, cycle, ts, kind, data.get("pid"),
-                                              data.get("name", data.get("exporter")), source, record.number,
-                                              json.dumps(data, ensure_ascii=False)))
-                                if len(batch) >= 1000:
-                                    self._insert(db, batch)
-                                    batch.clear()
-                        self._insert(db, batch)
-                        if not any(summary["counts"].values()):
-                            raise ValueError("没有有效的 sysmonitor/Top/QNX 记录，请检查日志格式及末尾换行")
-                        if not is_qnx and last_ts is not None and not cycle_has_s:
-                            summary["orphan_cycles"] += 1
-                        summary.update(segments=segment + 1, cycles=cycle, first_ts=first_ts, last_ts=last_ts)
-                        naming = naming_snapshot if naming_snapshot is not None else capture_naming(
-                            capture_method, device_name, started_at, first_ts)
-                        # Legacy callers may still send title; it no longer overrides automatic names.
-                        summary.update({key: value for key, value in naming.items() if key != "name"})
-                        db.execute("UPDATE sessions SET name=?, summary=? WHERE id=?",
-                                   (naming["name"], json.dumps(summary, ensure_ascii=False), session_id))
-                    finally:
-                        parsing.update(records=sum(summary["counts"].values()),
-                                       errors=summary["errors"], unknown=summary["unknown"], samples=cycle)
+                self._ingest_records(db, session_id, unique_sources, source_format, summary)
+                naming = naming_snapshot if naming_snapshot is not None else capture_naming(
+                    capture_method, device_name, started_at, summary.get("first_ts"))
+                # Legacy callers may still send title; it no longer overrides automatic names.
+                summary.update({key: value for key, value in naming.items() if key != "name"})
+                db.execute("UPDATE sessions SET name=?, summary=? WHERE id=?",
+                           (naming["name"], json.dumps(summary, ensure_ascii=False), session_id))
             return {"id": session_id, "duplicate": False}
+
+    def _ingest_records(self, db, session_id, sources, source_format, summary):
+        """Parse log streams and batch-insert records, mutating summary in place.
+
+        Shared by import_files (fresh session) and reimport_records (existing
+        session whose details were trimmed). The caller owns the transaction.
+        """
+        parser = {"top": iter_top_records, "qnx": iter_qnx_records}.get(source_format, iter_records)
+        is_qnx = source_format == "qnx"
+        last_ts = None
+        boot = None
+        segment = 0
+        cycle = 0
+        cycle_has_s = False
+        batch = []
+        first_ts = None
+        with span("import.parse", files=len(sources), records=0, errors=0, unknown=0, samples=0) as parsing:
+            processed = 0
+            try:
+                for source, stream in sources:
+                    last_sample = None
+                    for record in parser(stream):
+                        processed += 1
+                        if processed % 10000 == 0:
+                            parsing.update(records=sum(summary["counts"].values()),
+                                           errors=summary["errors"], unknown=summary["unknown"], samples=cycle)
+                        if record.error:
+                            summary["errors"] += 1
+                            if len(summary["issues"]) < 100:
+                                summary["issues"].append({"source": source, "line": record.number, "message": record.error})
+                            continue
+                        if record.kind is None:
+                            summary["unknown"] += 1
+                            continue
+                        kind, data = record.kind, dict(record.data)
+                        if kind in ("P", "DP"):
+                            normalize_process_record(data)
+                        sample = data.pop("_sample", None)
+                        new_sample = source_format == "top" and sample != last_sample
+                        last_sample = sample
+                        ts = data["ts"]
+                        changed_boot = (kind == "S" and "boot" in data and
+                                        boot is not None and data["boot"] != boot)
+                        backwards = last_ts is not None and ts < last_ts
+                        if changed_boot or backwards:
+                            segment += 1
+                            summary["event_count"] += 1
+                            if len(summary["events"]) < 100:
+                                summary["events"].append({"source": source, "line": record.number, "ts": ts,
+                                                          "message": "设备重启" if changed_boot else "时钟回拨或数据乱序"})
+                        if is_qnx or ts != last_ts or changed_boot or backwards or new_sample:
+                            if not is_qnx and last_ts is not None and not cycle_has_s:
+                                summary["orphan_cycles"] += 1
+                            cycle += 1
+                            cycle_has_s = False
+                        if kind == "S":
+                            boot = data.get("boot")
+                            cycle_has_s = True
+                            if source_format == "top":
+                                summary["timestamp_timezones"][data["timestamp_timezone"]] += 1
+                        if first_ts is None:
+                            first_ts = ts
+                        last_ts = ts
+                        summary["counts"][kind] += 1
+                        batch.append((session_id, segment, cycle, ts, kind, data.get("pid"),
+                                      data.get("name", data.get("exporter")), source, record.number,
+                                      json.dumps(data, ensure_ascii=False)))
+                        if len(batch) >= 1000:
+                            self._insert(db, batch)
+                            batch.clear()
+                self._insert(db, batch)
+                if not any(summary["counts"].values()):
+                    raise ValueError("没有有效的 sysmonitor/Top/QNX 记录，请检查日志格式及末尾换行")
+                if not is_qnx and last_ts is not None and not cycle_has_s:
+                    summary["orphan_cycles"] += 1
+                summary.update(segments=segment + 1, cycles=cycle, first_ts=first_ts, last_ts=last_ts)
+            finally:
+                parsing.update(records=sum(summary["counts"].values()),
+                               errors=summary["errors"], unknown=summary["unknown"], samples=cycle)
+
+    def reimport_records(self, session_id):
+        """Re-parse linked log files into a trimmed session, restoring record details."""
+        if not isinstance(session_id, str) or not session_id.strip() or len(session_id) > 128:
+            raise ValueError("会话 ID 无效")
+        with span("reimport.total"):
+            with self.connect(import_commit=True) as db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT summary FROM sessions WHERE id=?", (session_id,)).fetchone()
+                if row is None:
+                    raise KeyError(session_id)
+                summary = json.loads(row["summary"])
+                if not summary.get("records_trimmed"):
+                    raise ValueError("该会话未精简，无需重导入")
+                source_format = summary.get("source_format", "sysmonitor")
+                is_qnx = source_format == "qnx"
+                # Reset count-derived fields before re-parsing linked logs.
+                summary["counts"] = {k: 0 for k in (QNX_KINDS if is_qnx else ("S", "P", "D", "DE", "DP"))}
+                summary["errors"] = 0
+                summary["unknown"] = 0
+                summary["issues"] = []
+                summary["events"] = []
+                summary["event_count"] = 0
+                summary["segments"] = 0
+                summary["orphan_cycles"] = 0
+                if source_format == "top":
+                    summary["timestamp_timezones"] = {"UTC": 0, "local": 0}
+                # Collect linked log assets; directories hold capture UUID folders.
+                log_rows = db.execute("SELECT a.path, a.kind FROM session_logs sl "
+                                      "JOIN storage_assets a ON a.path=sl.path "
+                                      "WHERE sl.session=? ORDER BY a.path", (session_id,)).fetchall()
+                if not log_rows:
+                    raise ValueError("该会话没有关联的原始日志，无法重导入")
+                files = []
+                for asset in log_rows:
+                    path = Path(asset["path"])
+                    if asset["kind"] == "directory":
+                        if not path.is_dir():
+                            raise ValueError("关联日志目录不存在: " + asset["path"])
+                        files.extend(sorted(p for p in path.rglob("*") if p.is_file()))
+                    elif path.is_file():
+                        files.append(path)
+                    else:
+                        raise ValueError("关联日志文件不存在: " + asset["path"])
+                if not files:
+                    raise ValueError("关联日志目录中没有可导入的文件")
+                sources = []
+                try:
+                    for path in sorted(files, key=lambda p: rotation_key(p.name)):
+                        sources.append((path.name, open(path, "rb")))
+                    self._ingest_records(db, session_id, sources, source_format, summary)
+                finally:
+                    for _, stream in sources:
+                        stream.close()
+                summary.pop("records_trimmed", None)
+                summary.pop("records_trimmed_at", None)
+                db.execute("UPDATE sessions SET summary=? WHERE id=?",
+                           (json.dumps(summary, ensure_ascii=False), session_id))
+            return {"id": session_id, "reimported": True,
+                    "records": sum(summary["counts"].values())}
 
     def merge_sessions(self, session_ids, name=""):
         """Copy immutable samples atomically; keep capture boundaries and log owners."""
@@ -747,35 +830,95 @@ class Store(StorageMixin, GroupStore):
             return self._sample(marked_rows(cursor), count, limit)
 
     @staticmethod
-    def _sample(cursor, count, limit, extra_metrics=()):
+    def _sample(cursor, count, limit, extra_metrics=(), _id_key=None):
         import math
         if type(limit) is not int or limit < 1:
             raise ValueError("limit 必须是正整数")
         if count <= limit:
-            return {"points": [dict(_metric_point(row["data"], extra_metrics), segment=row["segment"], cycle=row["cycle"])
-                               for row in cursor], "total": count, "sampled": False}
+            points = []
+            for row in cursor:
+                if _id_key is not None:
+                    # In-memory producer: row IS the point dict with _id_key set.
+                    row.pop(_id_key, None)
+                    if not row.pop("_pre_rounded", False):
+                        for field in (*_SAMPLE_METRICS, *extra_metrics):
+                            if field in row:
+                                row[field] = round_metric(row[field])
+                    points.append(row)
+                    continue
+                raw = row["data"]
+                if isinstance(raw, dict):
+                    raw["segment"] = row["segment"]
+                    raw["cycle"] = row["cycle"]
+                    if not raw.pop("_pre_rounded", False):
+                        for field in (*_SAMPLE_METRICS, *extra_metrics):
+                            if field in raw:
+                                raw[field] = round_metric(raw[field])
+                    points.append(raw)
+                else:
+                    points.append(dict(_metric_point(raw, extra_metrics), segment=row["segment"], cycle=row["cycle"]))
+            return {"points": points, "total": count, "sampled": False}
         metrics = tuple(dict.fromkeys(
             (*extra_metrics, *(field for fields in NUMERIC.values() for field in fields))))
         width = max(1, math.ceil(count / max(1, limit // (2 * len(metrics) + 2))))
-        result, selected, extrema = [], {}, {}
+        result = []
+        first_id = None
+        first_point = None
+        last_id = None
+        last_point = None
+        extrema = {}
         for index, row in enumerate(cursor):
-            point = dict(_metric_point(row["data"], extra_metrics), segment=row["segment"], cycle=row["cycle"])
-            identity = row["id"]
+            if _id_key is not None:
+                # In-memory producer: row IS the point dict with _id_key set.
+                point = row
+                identity = point.pop(_id_key, index)
+                if not point.pop("_pre_rounded", False):
+                    for field in (*_SAMPLE_METRICS, *extra_metrics):
+                        if field in point:
+                            point[field] = round_metric(point[field])
+            else:
+                raw = row["data"]
+                if isinstance(raw, dict):
+                    # Already a dict from an in-memory producer; round in place.
+                    point = raw
+                    point["segment"] = row["segment"]
+                    point["cycle"] = row["cycle"]
+                    if not point.pop("_pre_rounded", False):
+                        for field in (*_SAMPLE_METRICS, *extra_metrics):
+                            if field in point:
+                                point[field] = round_metric(point[field])
+                else:
+                    point = dict(_metric_point(raw, extra_metrics), segment=row["segment"], cycle=row["cycle"])
+                identity = row["id"]
             if index % width == 0:
-                result.extend(value for _, value in sorted(selected.items()))
-                selected, extrema = {identity: point}, {}
+                # Flush previous bucket: first, last, and per-metric extrema.
+                if first_point is not None:
+                    bucket = {first_id: first_point, last_id: last_point}
+                    for i, p, _ in extrema.values():
+                        bucket[i] = p
+                    result.extend(value for _, value in sorted(bucket.items()))
+                first_id = identity
+                first_point = point
+                extrema = {}
+            # Track per-metric min/max within the bucket.
             for key in metrics:
-                if point.get(key) is None:
+                v = point.get(key)
+                if v is None:
                     continue
-                for mode in ("min", "max"):
-                    old = extrema.get((key, mode))
-                    if old is None or (point[key] < old[1][key] if mode == "min" else point[key] > old[1][key]):
-                        extrema[key, mode] = (identity, point)
-            # Keep only first/last and extrema; memory does not depend on bucket size.
-            first = min(selected)
-            selected = {first: selected[first], identity: point}
-            selected.update({i: p for i, p in extrema.values()})
-        result.extend(value for _, value in sorted(selected.items()))
+                lo = extrema.get((key, "min"))
+                if lo is None or v < lo[2]:
+                    extrema[key, "min"] = (identity, point, v)
+                hi = extrema.get((key, "max"))
+                if hi is None or v > hi[2]:
+                    extrema[key, "max"] = (identity, point, v)
+            last_id = identity
+            last_point = point
+        # Flush the final bucket.
+        if first_point is not None:
+            bucket = {first_id: first_point, last_id: last_point}
+            for i, p, _ in extrema.values():
+                bucket[i] = p
+            result.extend(value for _, value in sorted(bucket.items()))
         if len(result) > limit:
             # Very small budgets cannot retain every metric's extrema. Prefer
             # global extrema in metric order, then endpoints, without exceeding limit.
@@ -800,6 +943,8 @@ class Store(StorageMixin, GroupStore):
 
     def overview(self, session_id):
         session = self.session(session_id)
+        if session["summary"].get("records_trimmed"):
+            raise ValueError("该会话已精简记录明细，请先在存储管理中重导入后再生成报告")
         if session["summary"].get("source_format") == "qnx":
             with self.connect() as db:
                 segments = db.execute("""SELECT segment,MIN(ts) start,MAX(ts) end,COUNT(*) records

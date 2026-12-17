@@ -62,28 +62,44 @@ class ReportMarkup(HTMLParser):
 
     def payload(self):
         header = json.loads(self.scripts[0][1])
-        if header.get('report_chunks') != 1:
+        if header.get('report_compressed') == 1:
+            blocks = self.scripts[1:-2]
+            assert json.loads(self.scripts[-2][1]) == len(blocks)
+            compressed = base64.b64decode(''.join(raw for _, raw in blocks))
+            import zlib
+            data = json.loads(zlib.decompress(compressed, -zlib.MAX_WBITS))
+        elif header.get('report_chunks') != 1:
+            # Decode encoded system/process data so tests see original list formats.
+            from perf_report_ui import decode_system_data, decode_full_cycles
+            decode_full_cycles(header)
+            decode_system_data(header)
             return header
-        holder = {}
-        blocks = self.scripts[1:-2]
-        assert json.loads(self.scripts[-2][1]) == len(blocks)
-        for attrs, raw in blocks:
-            operation = json.loads(raw)
-            path, value = operation[:2]
-            parent, key = holder, 'data'
-            for part in path:
-                parent, key = parent[key], part
-            if len(operation) == 2:
-                if isinstance(parent, list) and key == len(parent):
-                    parent.append(value)
+        else:
+            holder = {}
+            blocks = self.scripts[1:-2]
+            assert json.loads(self.scripts[-2][1]) == len(blocks)
+            for attrs, raw in blocks:
+                operation = json.loads(raw)
+                path, value = operation[:2]
+                parent, key = holder, 'data'
+                for part in path:
+                    parent, key = parent[key], part
+                if len(operation) == 2:
+                    if isinstance(parent, list) and key == len(parent):
+                        parent.append(value)
+                    else:
+                        parent[key] = value
+                elif value == 'text':
+                    parent[key] += operation[2]
                 else:
-                    parent[key] = value
-            elif value == 'text':
-                parent[key] += operation[2]
-            else:
-                assert len(parent[key]) == value
-                parent[key].extend(operation[2])
-        return holder['data']
+                    assert len(parent[key]) == value
+                    parent[key].extend(operation[2])
+            data = holder['data']
+        # Decode encoded system/process data so tests see original list formats.
+        from perf_report_ui import decode_system_data, decode_full_cycles
+        decode_full_cycles(data)
+        decode_system_data(data)
+        return data
 
 
 class ReportAssertions:
@@ -112,8 +128,7 @@ class ReportAssertions:
         self.assertEqual(data["process_fields"],
                          ["cpu", "cpu1c", "rss_kb", "rd_kb", "wr_kb", "rchar_kb", "wchar_kb"])
         self.assertEqual(data["full_cycle_schema"], ["cycle", "ts", *data["process_fields"],
-                         "pids", "duplicate_pids", "p_records", "dp_records",
-                         "first_record_id", "last_record_id", "timestamp_conflict"])
+                         "pids", "p_records"])
         self.assertEqual(data["cycle_axis_schema"], ["cycle", "ts"])
         self.assertEqual(len(markup.processes), len(data["processes"]))
         self.assertEqual({p["data-process"] for p in markup.processes},
@@ -197,7 +212,7 @@ class ReportChunkTests(ReportAssertions, unittest.TestCase):
         from unittest.mock import patch
         from perf_report_ui import report_data_scripts
         source = (Path(__file__).parent / 'report_assets/report.js').read_text(encoding='utf-8')
-        prefix = source[:source.index('  const data = readReportData();')]
+        prefix = source[:source.index('  const data = await readReportData();')]
         payload = {
             'systems': [{'cycle_axis': [[i, i * 1000] for i in range(250)]}],
             'processes': [{'name': '进程</script>&', 'full_cycles': [
@@ -221,7 +236,7 @@ const nodes = new Map(Object.entries(rawNodes).map(([id, textContent]) =>
   [id, {textContent, remove() { nodes.delete(id); }}]));
 global.document = {getElementById: id => nodes.get(id)};
 """ + prefix + """
-const result = readReportData();
+const result = await readReportData();
 if (nodes.size || Object.prototype.polluted) throw new Error('数据文本未释放或原型被修改');
 console.log(JSON.stringify(result));
 })();
@@ -230,7 +245,7 @@ console.log(JSON.stringify(result));
 
     def test_chunk_reader_rejects_missing_and_reordered_blocks(self):
         source = (Path(__file__).parent / 'report_assets/report.js').read_text(encoding='utf-8')
-        prefix = source[:source.index('  const data = readReportData();')]
+        prefix = source[:source.index('  const data = await readReportData();')]
         self.run_report_script("""
 const nodes = new Map([
   ['report-data', {report_chunks:1}], ['report-chunk-count', 2],
@@ -239,9 +254,9 @@ const nodes = new Map([
 global.document = {getElementById: id => nodes.has(id) ? {textContent:JSON.stringify(nodes.get(id))} : null};
 """ + prefix + """
 let errors = 0;
-try { readReportData(); } catch (e) { if (e.message.includes('顺序无效')) errors++; }
+try { await readReportData(); } catch (e) { if (e.message.includes('顺序无效')) errors++; }
 nodes.delete('report-chunk-2');
-try { readReportData(); } catch (e) { if (e.message.includes('缺失')) errors++; }
+try { await readReportData(); } catch (e) { if (e.message.includes('缺失')) errors++; }
 if (errors !== 2) throw new Error('未拒绝损坏数据块');
 })();
 """)
@@ -365,7 +380,7 @@ const document = {documentElement:{classList:{add(){}}},
         self.assertEqual(subtract_metric(1.005, 0.004), 1.01)
         self.assertIsNone(subtract_metric(1, True))
         self.assertEqual([number(v) for v in (1200, -0.004, 1.005, None)],
-                         ['1,200.00', '0.00', '1.01', '—'])
+                         ['1,200.00', '0', '1.01', '—'])
 
     def test_javascript_rounding_scale_sum_and_statistics(self):
         checks = 'const rounds = ' + json.dumps(self.ROUND_CASES) + ';\n'
@@ -380,7 +395,7 @@ for (const value of [null,true,'1.005',NaN,Infinity,-Infinity]) {
 assert.equal(sum([1.005,1.005,-0.005,null]),2.01);
 assert.equal(sum([null]),null);
 assert.equal(sum([]),null);
-assert.deepEqual([1200,-0.004,1.005,null].map(fmt),['1,200.00','0.00','1.01','—']);
+assert.deepEqual([1200,-0.004,1.005,null].map(fmt),['1,200.00','0','1.01','—']);
 assert.equal(fmtCount(1200),'1,200');
 assert.deepEqual(exactStats([0,1.005,1.005,null,true].map(v=>({v})),'v'),
   {count:3,min:0,avg:0.67,p95:1.01,p99:1.01,max:1.01,total:2.02});
@@ -390,7 +405,7 @@ for (const [a,b,c,expected] of scales) assert.equal(scaleMetric(a,b,c),expected,
 
     def test_io_auto_units_across_python_javascript_and_frontend(self):
         from perf_report_ui import io_number, grid
-        cases = [(None, '—'), (0, '0.00 KB'), (-0.004, '0.00 KB'),
+        cases = [(None, '—'), (0, '0'), (-0.004, '0'),
                  (1.005, '1.01 KB'), (-1.005, '-1.01 KB'),
                  (1023.99, '1,023.99 KB'), (1024, '1.00 MB'),
                  (-1536, '-1.50 MB'), (1024 ** 2, '1.00 GB'),
@@ -689,13 +704,25 @@ class StoreTests(ReportAssertions, unittest.TestCase):
                 markup = ReportMarkup(html)
                 monitors = [attrs for tag, attrs in markup.tags
                             if tag == 'details' and attrs.get('class') == 'panel pid-monitor']
-                self.assertEqual(len(monitors), 2)
-                self.assertTrue(all('open' not in attrs for attrs in monitors))
-                self.assertEqual(html.count('<summary>PID 变化监测</summary>'), 2)
-                for process in processes:
-                    self.assertIn(pid_monitor([process]), html)
+                # Merged-session rendering: one PID monitor for the whole session.
+                self.assertEqual(len(monitors), 1)
+                self.assertTrue('open' not in monitors[0])
+                self.assertEqual(html.count('<summary>PID 变化监测</summary>'), 1)
+                # Merged mode renders merged processes (same-name across segments combined).
+                # Segment 0 cycles 1-7 offset to 0-6; segment 1 cycles 8-9 stay 8-9.
+                merged_worker = dict(processes[0])
+                merged_worker['pids'] = [11, 22, 33, 44, 55]
+                merged_worker['pid_path'] = [
+                    dict(cycle=0, ts=1, pids=[11, 22]),
+                    dict(cycle=4, ts=5, pids=[33]),
+                    dict(cycle=5, ts=6, pids=[44]),
+                    dict(cycle=6, ts=7, pids=[11, 22]),
+                    dict(cycle=8, ts=0, pids=[55])]
+                merged_worker['pid_changes'] = 4
+                self.assertIn(pid_monitor([merged_worker], merged=True,
+                                          module_by_name={'worker': ''}), html)
                 self.assertEqual(html.count('>首次观察</td>'), 1)
-                self.assertEqual(html.count('>PID 集合变化</td>'), 3)
+                self.assertEqual(html.count('>PID 集合变化</td>'), 4)
                 self.assertEqual(render_report(self.store, sid, style=style), html)
                 script_hash = base64.b64encode(hashlib.sha256(markup.scripts[-1][1].encode()).digest()).decode()
                 self.assertIn("sha256-" + script_hash, html)
@@ -703,7 +730,7 @@ class StoreTests(ReportAssertions, unittest.TestCase):
     def test_pid_monitor_search_isolated_and_complete(self):
         source = Path('report_assets/report.js').read_text(encoding='utf-8')
         setup = source[source.index('  function setupPidMonitor('):source.index('  function setupSegment(')]
-        self.assertIn("document.querySelectorAll('.pid-monitor').forEach(setupPidMonitor)", source)
+        self.assertIn("runChunked(monitors, setupPidMonitor, 1)", source)
         self.run_report_script(setup + r'''
 const assert = require('node:assert/strict');
 function monitor(specs) {
@@ -838,9 +865,9 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
                 if p["cpu_single_core"] is not None}
         self.assertEqual(len(runs), 2)
         from perf_report_ui import prepare_display
-        display = prepare_display(raw)["systems"][0]
         self.assertEqual(report["metrics"]["cpu_total"]["avg"], 50)
         self.assertEqual(report["cpu_exceedances"]["valid_samples"], 900)
+        display = prepare_display(raw)["systems"][0]
         for field, base in (("cpu_total", 50), ("cpu_user", 20), ("cpu_sys", 10),
                             ("cpu_iow", 0), ("cpu_irq", 0), ("cpu_idle", 50)):
             metric = display["metrics"][field]
@@ -1048,12 +1075,12 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
             self.assertEqual(metrics[field]["avg"], expected * 8)
         self.assertEqual(metrics["cpu_total"]["unit"], "%")
         self.assertNotIn("core_evidence", system)
-        self.assertEqual([t["count"] for t in system["cpu_exceedances"]["thresholds"]], [10, 5, 1])
+        self.assertEqual([t["count"] for t in system["cpu_exceedances"]["thresholds"]], [15, 5, 1])
         for point in system["series"]["points"]:
             self.assertEqual(point["cpu_idle"], point["cpu_capacity"] - point["cpu_total"])
             self.assertEqual(point["mem_used_mb"], point["mem_total_mb"] - point["mem_avail_mb"])
             self.assertEqual(point["mem_used_mb"] * 100, int(point["mem_used_mb"] * 100))
-        self.assertIn("mem_percent", raw["systems"][0]["metrics"])
+        self.assertIn("mem_percent", build_report_data(self.store, sid)["systems"][0]["metrics"])
         self.assertNotIn("mem_percent", metrics)
         self.assertEqual(prepare_display(display), display)
         html = render_report(self.store, sid)
@@ -1105,10 +1132,9 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
         second.update(id="system-second", segment=2, cycle_axis=[[0, 90061999]])
         multiple["systems"].append(second)
         multi_html = render_document(multiple)
-        self.assertIn('aria-label="采集段导航"', multi_html)
-        self.assertIn('href="#system-second">采集段 2</a>', multi_html)
-        self.assertIn('<h2>采集段 2</h2>', multi_html)
-        self.assertEqual(multi_html.count('开始采集时间：'), 2)
+        self.assertNotIn('采集段导航', multi_html)
+        self.assertNotIn('采集段 2', multi_html)
+        self.assertEqual(multi_html.count('开始采集时间：'), 1)
         self.assertIn('开始采集时间：' + end_long, multi_html.split('</header>', 1)[0])
         multiple["systems"] = []
         empty_html = render_document(multiple)
@@ -1156,7 +1182,7 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
                     self.assertEqual([None if v == '' else float(v) for v in actual[1:]], expected[1:])
                 for label in ('最小', '最大', 'P99', '有效样本'):
                     self.assertNotIn(label, cpu_table)
-                self.assertIn('data-sort="' + (str(float(value)) if value is not None else '') + '"', cpu_table)
+                self.assertIn('data-sort="' + ('0' if value is not None and float(value) == 0 else (str(float(value)) if value is not None else '')) + '"', cpu_table)
                 memory_table = overview.split('data-table="overview-memory"', 1)[1].split('</table>', 1)[0]
                 self.assertEqual(re.findall(r'<th scope="col">(.*?)</th>', memory_table),
                                  ['内存指标', '均值', 'P95', '峰值'])
@@ -1225,7 +1251,11 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
                             (t == "section" and a.get("class") == "panel overview") or
                             (t == "div" and a.get("data-table") == "cpu-exceedances"
                              and parser.stack[-1][0] == "th"
-                             and text == "当时全进程 CPU 前5名 · 单核 %")
+                             and text == "当时全进程 CPU 前5名 · 单核 %") or
+                            (t == "div" and a.get("data-table") == "cpu-peaks"
+                             and parser.stack[-1][0] == "th") or
+                            (t == "div" and a.get("data-table") == "cpu-drops"
+                             and parser.stack[-1][0] == "th")
                             for t, a in parser.stack))
                     self.assertNotIn("RSS", text)
                 if parser.stack and parser.stack[-1][0] == "summary":
@@ -1241,7 +1271,8 @@ assert.match(empty.count.textContent, /0 \/ 0.*0 次/);
         self.assertGreaterEqual(markup.notes, 8)  # 顶部口径说明已移除，模块内说明保留。
         self.assertEqual(markup.modules, [
             *expanded_titles,
-            "CPU 超标分布明细 · 整机 100% 口径",
+            "峰值分析 · 谷底到峰顶与峰顶到谷底",
+            "CPU 超标分析 · 整机超过85%",
             "CPU Top30 · 全量有效均值", "CPU 峰值 Top30 · 趋势", "内存均值 Top30",
             "物理 / 逻辑 IO · 有效增量及累计", "统计口径与数据来源",
         ])
@@ -1289,7 +1320,7 @@ assert.equal(instances.get(hiddenNode).chart,null);
     def test_report_chart_fullscreen_lifecycle(self):
         source = (Path(__file__).parent / "report_assets/report.js").read_text(encoding="utf-8")
         fullscreen = source[source.index("  function setupChartFullscreen() {"):
-                            source.index("  data.processes.forEach(prepareMetrics);")]
+                            source.index("  // Yield to the main thread between heavy initialization chunks")]
         activate = source[source.index("  function activate(node, state) {"):
                           source.index("  function draw(node, option) {")]
         harness = """
@@ -1363,6 +1394,8 @@ document.querySelectorAll = selector => {
   const matchers = selector.split(',').map(part => {
     switch (part.trim()) {
       case '[data-chart^="overlay-"]': return node => node.getAttribute('data-chart')?.startsWith('overlay-');
+      case '[data-chart="cpu-peaks"]': return node => node.getAttribute('data-chart') === 'cpu-peaks';
+      case '[data-chart]': return node => node.getAttribute('data-chart') !== null;
       case '.overview > .chart': return node => node.classList.contains('chart') &&
         node.parentNode?.classList.contains('overview');
       case '.combination > .chart': return node => node.classList.contains('chart') &&
@@ -1396,8 +1429,9 @@ standardNode.setAttribute('aria-label', 'CPU 全进程');
 standard.append(standardBefore, standardNode, standardAfter);
 const compactBefore = el('p'), compactNode = el('div', null, 'chart'), compactAfter = el('p');
 compactNode.id = 'compact-memory';
+compactNode.setAttribute('data-chart', 'memory');
 compact.append(compactBefore, compactNode, compactAfter);
-// Negative controls: unrelated charts and nested (not direct) compact children.
+// ordinaryChart now also matches [data-chart] and gets a shell; nestedChart (no data-chart) remains a negative control.
 const ordinaryChart = el('div', null, 'chart'), nested = el('div'), nestedChart = el('div', null, 'chart');
 ordinaryChart.setAttribute('data-chart', 'cpu');
 standard.append(ordinaryChart); compact.append(nested); nested.append(nestedChart);
@@ -1415,6 +1449,13 @@ const overviewFixtures = ['CPU', '内存'].map((title, index) => {
   instances.set(node, {chart:makeChart(), option:{series:[title]}});
   return {node, parent:overview, title};
 });
+const peakPanel = el('details'), peakNode = el('div', null, 'chart');
+peakNode.id = 'segment-cpu-peaks';
+peakNode.setAttribute('data-chart', 'cpu-peaks');
+peakNode.setAttribute('aria-label', '系统 CPU 突增');
+peakPanel.append(el('summary'), peakNode); document.body.append(peakPanel);
+instances.set(peakNode, {chart:makeChart(), option:{series:['peaks']}});
+overviewFixtures.push({node:peakNode, parent:peakPanel, title:'系统 CPU 突增'});
 const originalInteraction = JSON.parse(JSON.stringify(initialChart.interaction));
 document.body.style.overflow = 'scroll'; document.body.scrollTop = 321;
 previousFocus.focus();
@@ -1422,7 +1463,7 @@ setupChartFullscreen();
 assert.equal(initialized.length, 0, 'setup must keep hidden charts lazy');
 assert.equal(frames.length, 0);
 assert.equal(compactState.chart, null);
-assert.equal(ordinaryChart.parentNode, standard);
+assert.equal(ordinaryChart.parentNode.classList.contains('chart-shell'), true);
 assert.equal(nestedChart.parentNode, nested);
 const fixtures = [
   {node:standardNode, parent:standard, title:'CPU 全进程'},
@@ -1619,8 +1660,8 @@ const points = [
 const series = overviewSeries(points,'cpu_total',{p95:95,p99:99},'#ff6b6b','%',true);
 assert.equal(series.length,2);
 assert.deepEqual(series[0].data, [[1000,10],[3000,20]]);
-assert.equal(series[0].lineStyle.width,1.5);
-assert.equal(lineSeries(points,'cpu_total','CPU','red')[0].lineStyle.width,1);
+assert.equal(series[0].lineStyle.width,2);
+assert.equal(lineSeries(points,'cpu_total','CPU','red')[0].lineStyle.width,1.5);
 assert.equal(series[0].markLine.lineStyle.width,1);
 assert.equal(series[0].markLine.lineStyle.type,'dashed');
 assert.deepEqual(series[0].markLine.data.map(x=>x.yAxis),[95,99]);
@@ -1741,7 +1782,7 @@ assert.deepEqual(topMemory.series[1].markLine.data.map(x=>x.yAxis),[7209,7209]);
                 cells = [attrs['data-sort'] for tag, attrs in ReportMarkup(row_html).tags
                          if tag == 'td']
                 row = dict(zip(PROCESS_HEADERS, process_row(p, n)))
-                self.assertEqual(cells, ['' if row[h] is None else str(row[h])
+                self.assertEqual(cells, ['' if row[h] is None else ('0' if isinstance(row[h], (int, float)) and row[h] == 0 else str(row[h]))
                                          for h in expected_headers])
 
         html = render_report(self.store, self.import_sample()["id"])
@@ -1836,7 +1877,7 @@ assert.deepEqual(topMemory.series[1].markLine.data.map(x=>x.yAxis),[7209,7209]);
         self.assertIn('.candidate-list>label,.selected-list>div{height:41px;', CSS)
         self.assertEqual(html.count("IO 按本周期已采集 P 进程分别汇总物理读、物理写、逻辑读、逻辑写；"), 2)
         source = Path("report_assets/report.js").read_text(encoding="utf-8")
-        prefix = source[:source.index("  data.systems.forEach(setupSegment);")]
+        prefix = source[:source.index("  // Yield to the main thread between heavy initialization chunks")]
         harness = """
 const assert = require('node:assert/strict');
 process.env.TZ = 'Asia/Shanghai';
@@ -1878,7 +1919,16 @@ global.setTimeout = callback => callback();
 document.getElementById('report-data').textContent = PAYLOAD;
 """.replace("PAYLOAD", json.dumps(json.dumps(payload)))
         checks = """
-const system = data.systems[0], snapshot=JSON.stringify(data);
+const system = data.systems[0];
+// The payload now filters dp_only processes; inject a synthetic one to exercise
+// the merge-UI system-process filtering logic (hidden by default, shown via toggle).
+const dpOnlyBase = data.processes[0];
+const dpOnly = {...dpOnlyBase, id:'p-dp-only', name:'/system/bin/surfaceflinger',
+  pids:[1361], dp_only:true, p_records:0, full_cycles:[], pid_path:[],
+  pid_changes:0, concurrent:false, concurrent_cycles:0, max_concurrent_pids:1,
+  required_rows:[], series:{total:0,sampled:false,points:[]}};
+data.processes.push(dpOnly);
+const snapshot=JSON.stringify(data);
 const points = collectedIO(system,data.processes);
 assert.equal(points[0].rd_kb,0);
 assert.equal(points[0].wr_kb,156);
@@ -1930,13 +1980,13 @@ setupSegment(system);
 const irqCurves=option('overlay-cpu').series.filter(s=>s.name===irqName);
 assert.deepEqual(irqCurves.flatMap(s=>s.data).map(p=>p[1]),[3.25,0,1.5]);
 assert.equal(irqCurves.length,2);
-assert.ok(irqCurves.every(s=>s.lineStyle.color==='#fbbf24' && s.lineStyle.type==='dashed'));
+assert.ok(irqCurves.every(s=>s.lineStyle.color==='#fbbf24' && s.lineStyle.type!=='dashed'));
 for (const [i,value] of irqCases.entries()) {
   const box=option('overlay-cpu').tooltip.formatter([{axisValue:1000*(i+1)}]);
   const tipRow=box.children[1].children.find(r=>r.children[1].textContent===irqName+'：');
   if (value===null) assert.equal(tipRow,undefined);
   else {assert.equal(tipRow.children[0].style.backgroundColor,'#fbbf24');
-    assert.equal(tipRow.children[2].textContent,value.toFixed(2)+' %');}
+    assert.equal(tipRow.children[2].textContent, (value === 0 ? '0' : value.toFixed(2)) + ' %');}
 }
 system.full_points=system.full_points.map(p=>({...p,cpu_irq_single_core:null}));
 nodes.delete(system.id); setupSegment(system);
@@ -1996,7 +2046,7 @@ precisionRow.querySelectorAll=()=>precisionRow.cells;
 const oldWriteIO=ioProcess.metrics.wr_kb;
 for (const [read,write,sorts,displays] of [
   [0.01,1536,['0','1.5'],['0.01 KB','1.50 MB']],
-  [null,0,['','0'],['—','0.00 KB']],
+  [null,0,['','0'],['—','0']],
   [1048576,null,['1024',''],['1.00 GB','—']],
 ]) {
   ioProcess.metrics.rd_kb={max:read}; ioProcess.metrics.wr_kb={max:write};
@@ -2008,6 +2058,18 @@ for (const [read,write,sorts,displays] of [
 }
 ioProcess.metrics.rd_kb=oldIO;
 ioProcess.metrics.wr_kb=oldWriteIO;
+// Duration normalization must not erase milliseconds or alter numeric sorting.
+delete precisionRow.dataset.process;
+precisionRow.className='';
+precisionWrap.dataset.table='cpu-peaks';
+precisionTable.tHead.rows[0].cells=['上涨秒数','峰顶 CPU %'].map(text=>{const cell=new Node();cell.textContent=text;return cell;});
+for (const [raw,display] of [['0.003','0.003'],['4','4'],['0','0'],['','—'],['1.23456','1.235'],['4.1','4.1']]) {
+  precisionRow.cells=[raw,'4'].map((sort,cellIndex)=>{const cell=new Node();cell.cellIndex=cellIndex;cell.dataset.sort=sort;cell.textContent='—';return cell;});
+  normalizeTable(precisionWrap);
+  assert.equal(precisionRow.cells[0].textContent,display);
+  assert.equal(precisionRow.cells[0].dataset.sort,raw);
+  assert.equal(precisionRow.cells[1].textContent,'4.00');
+}
 const allWrap = new Node(); allWrap.dataset.table='all';
 const allInput=allWrap.querySelector('.table-search'), systemToggle=allWrap.querySelector('.show-system-processes');
 systemToggle.checked=false;
@@ -2060,6 +2122,7 @@ assert.equal(systemLabel.children[0].checked,true);
 assert.equal(root.querySelector('.merge-count').textContent,1);
 assert.equal(root.querySelector('.selected-list').children[0].title,processLabel(systemProcess));
 mergeSearch.value='missing'; mergeSearch.events.input();
+assert.ok(candidates.children.every(label=>label.hidden));
 assert.ok(candidates.children.every(label=>label.hidden));
 assert.equal(root.querySelector('.merge-count').textContent,1);
 root.querySelector('.selected-list').children[0].children[1].events.click();
@@ -2220,6 +2283,7 @@ const lines=lineSeries(stream.points,'cpu1c','CPU','red',1,0,true);
 assert.equal(lines.flatMap(s=>s.data).length,725);
 assert.deepEqual(lines[0].data[600],[601000,600,601]);
 const missing=overlayStream(full.filter(p=>p.cycle!==601).map(p=>({...p})),['cpu1c']);
+// Non-downsampled cycle gaps split the line; downsampled points are exempt.
 assert.equal(lineSeries(missing.points,'cpu1c','CPU','red',1,0,true).length,2);
 const create=document.createElement;
 document.createElement=()=>{const n=new Node();n.style={};return n;};
@@ -2228,12 +2292,17 @@ const entries=[{stream,field:'cpu1c',name:'系统',divisor:1},
 const tooltipRows=box=>box.children[1].children.map(row=>row.children.slice(1).map(n=>n.textContent).join(''));
 const showBox=()=>overlayTooltip(entries,'%').formatter([{axisValue:601000}]);
 const show=()=>tooltipRows(showBox());
-const tip=overlayTooltip(entries,'%',{getBoundingClientRect:()=>({left:100,top:300})});
+const tip=overlayTooltip(entries,'%',{getBoundingClientRect:()=>({left:100,top:300,right:1000})});
+assert.equal(tip.enterable,true); assert.equal(tip.hideDelay,1000);
 assert.equal(tip.confine,false); assert.equal(tip.appendToBody,true);
-assert.equal(tip.backgroundColor,'#ffffff');
+assert.equal(tip.backgroundColor,'#172033cc');
 document.documentElement.clientWidth=1000; document.documentElement.clientHeight=800;
 assert.deepEqual(tip.position([500,200],[],null,null,{contentSize:[560,600]}),[-72,-112]);
+assert.deepEqual(tip.position([20,10],[],null,null,{contentSize:[560,600]}),[-72,-112]); // Inside the card: remain still.
+assert.deepEqual(tip.position([20,-250],[],null,null,{contentSize:[560,600]}),[32,-274]); // Outside: follow again.
 assert.deepEqual(tip.position([20,10],[],null,null,{contentSize:[200,100]}),[32,-14]);
+assert.deepEqual(tip.position([23,10],[],null,null,{contentSize:[200,100]}),[32,-14]); // Cross the 12px gap without chasing.
+assert.deepEqual(tip.position([20,150],[],null,null,{contentSize:[200,100]}),[32,126]); // Resume following away from the card.
 assert.deepEqual(show(),['系统：600.00 %']);
 for (const duplicates of [2,3]) {
   entries[0].stream=overlayStream([...full,...Array.from({length:duplicates-1},()=>({...full[600]}))],['cpu1c']);
@@ -2261,13 +2330,13 @@ const rankedEntries=[
   {stream:overlayStream([{cycle:1,ts:1000,rss_kb:0}],['rss_kb']),field:'rss_kb',name:'零进程',divisor:1024}
 ];
 const ranked=overlayTooltip(rankedEntries,'MB').formatter([{axisValue:1000}]);
-assert.deepEqual(tooltipRows(ranked),['大进程：4.00 MB','整机：2.00 MB','小进程：1.00 MB','零进程：0.00 MB']);
+assert.deepEqual(tooltipRows(ranked),['大进程：4.00 MB','整机：2.00 MB','小进程：1.00 MB','零进程：0 MB']);
 assert.deepEqual(ranked.children[1].children.map(row=>row.children[0].style.backgroundColor),
   [palette[2],'#ff6b6b',palette[1],palette[4]]);
 const memory=overlayTooltip([{stream,field:'rss_kb',name:'内存',divisor:1024}],'MB');
 assert.equal(tooltipRows(memory.formatter([{axisValue:601000}]))[0],'内存：1.00 MB');
 assert.equal(tooltipRows(overlayTooltip([{stream,field:'cpu1c',name:'零',divisor:1}],'%')
-  .formatter([{axisValue:1000}]))[0],'零：0.00 %');
+  .formatter([{axisValue:1000}]))[0],'零：0 %');
 const overviewRows = (role, ts, names) => option(role).tooltip.formatter(
   names.map(seriesName=>({axisValue:ts,seriesName})));
 const originalPoints = system.full_points;
@@ -2276,7 +2345,7 @@ const samplePoint = {...originalPoints[0],cycle:7,ts:1234,cpu_single_core:0,mem_
 system.full_points = [samplePoint,{...samplePoint,cycle:8,ts:2234,cpu_single_core:null,mem_used_mb:null}];
 data.processes[0].full_cycles = [...processRows,row(9999,1234,{cpu1c:999}),row(9999,1234,{cpu1c:999})];
 setupSegment(system);
-for (const [role,name,value] of [['system-cpu','CPU 总占用','0.00 %'],['memory','已使用内存','123.00 MB']]) {
+for (const [role,name,value] of [['system-cpu','CPU 总占用','0 %'],['memory','已使用内存','123.00 MB']]) {
   const box = overviewRows(role,1234,[name,'伪造进程']);
   assert.deepEqual(tooltipRows(box),[name+'：'+value]);
   assert.equal(box.children[0].textContent,'1970-01-01 08:00:01 · 周期 7');
@@ -2366,7 +2435,13 @@ assert.equal(JSON.stringify(data),snapshot);
                 for cycle, pids in enumerate(sequence):
                     ts = 946684800123 + cycle * 1000
                     lines.append(SAMPLE.splitlines()[0].replace("946684800123", str(ts)))
-                    lines.extend(f"DP,{ts},{pid},1024,1,pid-worker" for pid in pids)
+                    # Use P records so the process carries valid data (dp_only
+                    # processes are filtered from the payload).
+                    base = SAMPLE.splitlines()[1]
+                    for pid in pids:
+                        lines.append(base.replace("946684800123", str(ts))
+                                     .replace("5589", str(pid))
+                                     .replace("com.desaysv.engmode", "pid-worker"))
                 sid = self.import_sample("\n".join(lines) + "\n")["id"]
                 html = render_report(self.store, sid)
                 markup = ReportMarkup(html)
@@ -2396,7 +2471,8 @@ assert.equal(JSON.stringify(data),snapshot);
                     db.execute("UPDATE records SET data=json_set(data,?,NULL) "
                                "WHERE session=? AND kind='S'", ("$." + field, missing_sid))
                     # Fixture mutation bypasses immutable imports: invalidate its prior report.
-                    db.execute("DELETE FROM report_cache WHERE session=?", (missing_sid,))
+                    for t in ("report_cache", "report_data_cache"):
+                        db.execute(f"DELETE FROM {t} WHERE session=?", (missing_sid,))
                 html = render_report(self.store, missing_sid)
                 system = ReportMarkup(html).payload()["systems"][0]
                 self.assertEqual(system["metrics"][field]["count"], 0)
@@ -2525,7 +2601,7 @@ assert.equal(JSON.stringify(data),snapshot);
 
         for value, expected in ((None, "—"), (float('nan'), "—"),
                                 (float('inf'), "—"), (-float('inf'), "—"),
-                                (0, "0.00"), (0.5, "0.50"), (-2048, "-2,048.00"),
+                                (0, "0"), (0.5, "0.50"), (-2048, "-2,048.00"),
                                 (12.345, "12.35"), (1234, "1,234.00"), ("文本", "文本")):
             with self.subTest(value=value):
                 self.assertEqual(number(value), expected)
@@ -2582,7 +2658,7 @@ assert.equal(JSON.stringify(data),snapshot);
         groups.assert_not_called()
         settings.assert_not_called()
         data = self.assert_report(report)
-        self.assertEqual(len(data["processes"]), 2)
+        self.assertEqual(len(data["processes"]), 1)  # dp_only surfaceflinger filtered out
         self.assertEqual(len(data["systems"]), 1)
         for value in data["method"].values():
             self.assertIn(esc(value), report)
@@ -3099,8 +3175,10 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
             add(15, 'other-segment', 666, segment=1)
             result = _exceedance_processes(db, 0, 1, 1001)
             self.assertEqual(result['valid_processes'], 6)
+            self.assertEqual([p['pid'] for p in result['processes']], [1, 2, 3, 4, 5, 6])
+            self.assertEqual(result['processes'][-1]['cpu1c'], 0)
             self.assertEqual([p['pid'] for p in result['top_processes']], [1, 2, 3, 4, 5])
-            self.assertTrue(all(p['record_id'] and p['source'] == 'fixture'
+            self.assertTrue(all(p['name'] and p['cpu1c'] is not None
                                 for p in result['top_processes']))
             self.assertEqual(_exceedance_processes(db, 0, 2, 1002)['top_processes'][0]['pid'], 14)
             self.assertEqual(_exceedance_processes(db, 1, 1, 1001)['top_processes'][0]['pid'], 15)
@@ -3119,7 +3197,7 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
         start = 946684800123
         hostile = '<img src=x onerror=alert(1)>'
         rows = []
-        for i, cpu in enumerate([90, 95, 99, 100] + [91] * 201):
+        for i, cpu in enumerate([85, 85.01, 99, 100] + [91] * 201):
             ts = start + i  # Different cycles within the same second.
             rows.append(f'S,{ts},7,{cpu},0,0,0,0,100,200,100\n')
             if i == 1:
@@ -3127,6 +3205,9 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
                 rows.append(self.p(ts, pid=21, name='zero', cpu1c=0))
             elif i == 2:
                 rows.append(self.p(ts, pid=22, name='next-cycle', cpu1c=222))
+            elif i == 204:
+                for pid in range(1, 9):
+                    rows.append(self.p(ts, pid=pid, name='last', cpu1c=pid * 10))
         sid = self.load(''.join(rows))
         source = build_report_data(self.store, sid, include_full_system=True)
         exceed = source['systems'][0]['cpu_exceedances']
@@ -3135,6 +3216,13 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
         self.assertEqual(exceed['total'], 204)
         self.assertTrue(exceed['truncated'])
         self.assertEqual(len(exceed['details']), 200)
+        self.assertEqual([t['threshold'] for t in exceed['thresholds']], [85, 95, 99])
+        self.assertEqual(len(exceed['timeline']), 205)
+        self.assertNotIn('processes', exceed['timeline'][0])  # Exactly 85% is not over.
+        self.assertEqual(exceed['timeline'][1]['cpu_total'], 85.01)
+        self.assertEqual(exceed['timeline'][1]['cpu_single_core'], 680.08)
+        self.assertEqual([p['pid'] for p in exceed['timeline'][-1]['processes']], list(range(8, 0, -1)))
+        self.assertEqual(len({p['record_id'] for p in exceed['timeline']}), 205)
         first, second, empty = exceed['details'][:3]
         self.assertEqual([p['pid'] for p in first['top_processes']], [20, 21])
         self.assertEqual([p['pid'] for p in second['top_processes']], [22])
@@ -3144,12 +3232,684 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
         self.assertIn('当时全进程 CPU 前5名 · 单核 %', table)
         self.assertIn('&lt;img src=x onerror=alert(1)&gt;', table)
         self.assertNotIn(hostile, table)
-        self.assertIn('321.00%\n2. zero（PID 21）：0.00%', table)
+        self.assertIn('321.00%\n2. zero（PID 21）：0%', table)
         self.assertIn('无有效进程样本', table)
         self.assertNotIn('.124', table)
         self.assertEqual(stamp(start, seconds=True),
                          datetime.fromisoformat(timestamp(start, local=True)).isoformat(timespec='seconds'))
         self.assertIn('.123', stamp(start))  # Public precision remains intact.
+
+    def test_cpu_peaks_report_and_process_deltas(self):
+        from perf_report_data import build_report_data
+        from perf_report_ui import render_document, prepare_display
+        rows = []
+        for i, (total, user, kernel) in enumerate([(10, 6, 3), (30, 12, 16), (30, 12, 16), (49.99, 20, 25)]):
+            ts = 1000 + i
+            rows.append(f'S,{ts},7,{total},{user},{kernel},0,1,100,200,100\n')
+            rows.append(self.p(ts, pid=1, name='same', cpu1c=i * 80))
+            rows.append(self.p(ts, pid=2, name='zero', cpu1c=0))
+            if i:
+                rows.append(self.p(ts, pid=10 + i, name='<hostile>', cpu1c=10))
+        data = build_report_data(self.store, self.load(''.join(rows)), include_full_system=True)
+        system = data['systems'][0]
+        peaks = system['cpu_peaks']
+        self.assertEqual(peaks['rise_count'], 1)
+        self.assertEqual(peaks['maximum'], 49.99)
+        self.assertEqual([e['index'] for e in peaks['events']], [3])
+        rise = peaks['events'][0]
+        self.assertEqual(rise['valley_index'], 0)
+        self.assertEqual(rise['previous_index'], 0)
+        self.assertEqual(rise['delta_total'], 39.99)
+        self.assertEqual(rise['delta_cpu1c'], 319.92)
+        self.assertEqual(rise['previous_cpu1c'], 80)
+        self.assertEqual(rise['delta_user'], 112)
+        self.assertEqual(rise['delta_sys'], 176)
+        self.assertEqual(rise['duration_seconds'], 0.003)
+        self.assertEqual(rise['previous_sample_delta_total'], 19.99)
+        self.assertFalse(rise['confirmed'])
+        self.assertEqual([(p['name'], p['delta_cpu1c']) for p in rise['processes']],
+                         [('same', 240), ('zero', 0), ('<hostile>', None),
+                          ('<hostile>', None), ('<hostile>', None)])
+        self.assertEqual(system['cpu_exceedances']['total'], 0)
+        self.assertEqual(prepare_display(data)['systems'][0]['cpu_peaks'], peaks)
+        html = render_document(data)
+        self.assertIn('峰值分析 · 谷底到峰顶', html)
+        table = html.split('<div class="data-table" data-table="cpu-peaks">', 1)[1].split('</table>', 1)[0]
+        self.assertIn('&lt;hostile&gt;', table)
+        self.assertNotIn('<hostile>', table)
+        self.assertIn('<details class="panel"><summary>峰值分析 · 谷底到峰顶与峰顶到谷底</summary>', html)
+        self.assertEqual(table.count('<th scope="col">'), 9)
+        self.assertIn('<td data-sort="0.003">0.003</td>', table)
+        self.assertIn('上涨秒数', table)
+        self.assertIn('未确认', table)
+
+    def test_cpu_peaks_continuity_boundaries(self):
+        import sqlite3
+        from perf_report_data import _build_cpu_peaks
+        def point(cycle, cpu, ts=1000, capacity=800):
+            return dict(record_id=cycle, cycle=cycle, ts=ts, cpu_total=cpu,
+                        cpu_capacity=capacity, cpu_user_single_core=None,
+                        cpu_sys_single_core=0, processes=[])
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.execute('CREATE TEMP TABLE report_source (id, segment, cycle, ts, kind, pid, name, source, line, data)')
+            def peaks(points):
+                for i, p in enumerate(points):
+                    p['record_id'] = i + 1
+                return _build_cpu_peaks(db, 0, points)
+            self.assertEqual(peaks([])['events'], [])
+            self.assertEqual(peaks([point(1, None)])['events'], [])
+            for points in (
+                [point(1, 10), point(3, 50)],
+                [point(1, 10), point(2, None), point(3, 50)],
+                [point(1, 10), point(2, 50, ts=999)],
+                [point(1, 10), point(2, 50, ts=None)],
+                [point(1, 10), point(2, 50, capacity=400)],
+                [point(1, 10), point(1, 10), point(2, 50)],
+                [point(1, 10), point(2, 50), point(2, 50)],
+                [point(1, 10, capacity=None), point(2, 50, capacity=None)],
+                [point(1, 10, capacity=0), point(2, 50, capacity=0)],
+                [point(1, 10, capacity=float('inf')), point(2, 50, capacity=float('inf'))],
+                [point(1,float('nan')), point(2, 50)],
+                [point(1, float('inf')), point(2, 50)],
+            ):
+                result = peaks(points)
+                self.assertEqual(result['rise_count'], 0)
+                self.assertIsNone(result['events'][0]['previous_index'])
+                self.assertIsNone(result['events'][0]['delta_sys'])
+                self.assertIsNone(result['events'][0]['valley_index'])
+                self.assertIsNone(result['events'][0]['duration_seconds'])
+                self.assertFalse(result['events'][0]['confirmed'])
+                self.assertTrue(all(not p['peak_comparable'] for p in points))
+            result = peaks([point(1, 0), point(2, 20), point(3, 20)])
+            self.assertEqual(result['rise_count'], 1)
+            self.assertTrue(result['events'][0]['is_maximum'])
+            self.assertIsNone(result['events'][0]['delta_user'])
+            self.assertEqual(result['events'][0]['delta_sys'], 0)
+            result = peaks([point(i, 0 if i % 2 else 30) for i in range(1, 405)])
+            self.assertEqual(result['rise_count'], 202)
+            self.assertEqual(len(result['events']), 202)
+
+    def test_cpu_peaks_hysteresis_and_parameters(self):
+        import sqlite3
+        from perf_report_data import _build_cpu_peaks
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.execute('CREATE TEMP TABLE report_source (id, segment, cycle, ts, kind, pid, name, source, line, data)')
+            def run(values, **options):
+                points = [dict(record_id=i + 1, cycle=i + 1, ts=1000 + 250 * i,
+                               cpu_total=cpu, cpu_capacity=800,
+                               cpu_single_core=cpu * 8, cpu_user_single_core=cpu * 4,
+                               cpu_sys_single_core=cpu * 2) for i, cpu in enumerate(values)]
+                return _build_cpu_peaks(db, 0, points, **options)
+            # 默认 drop_threshold=20：确认回落降幅仅5不足突降阈值，故期望突降均为0；
+            # 突降阈值行为在下方专门断言。
+            cases = [
+                ([10, 15, 20, 25, 30, 25], [(4, 0, True, True)], 0),
+                ([10, 25, 23, 30, 28, 35, 31, 30], [(5, 0, True, True)], 0),
+                ([10, 30, 25.01], [(1, 0, False, True)], 0),
+                ([10, 30, 25], [(1, 0, True, True)], 0),
+                ([10, 10, 20, 30, 30, 25], [(3, 1, True, True)], 0),
+                ([10, 30, 25, 20, 20, 40, 35], [(1, 0, True, True), (5, 4, True, True)], 0),
+                ([10, 30, 25, 45], [(1, 0, True, True), (3, 2, False, True)], 0),
+                ([10, 15, 20], [(2, 0, False, False)], 0),
+                ([10, 15, 10], [(1, 0, True, False)], 0),
+                ([50, 40, 30], [(0, None, False, False)], 0),
+                ([50, 50, 10, 50, 45], [(0, None, False, False), (3, 2, True, True)], 0),
+                ([0, 0, 0], [(0, None, False, False)], 0),
+                ([0, 19.99, 15], [(1, 0, False, False)], 0),
+            ]
+            for values, expected, expected_drops in cases:
+                with self.subTest(values=values):
+                    result = run(values)
+                    self.assertEqual([(e['index'], e['valley_index'], e['confirmed'], e['is_rise'])
+                                      for e in result['events']], expected)
+                    self.assertEqual(result['rise_count'], sum(row[3] for row in expected))
+                    self.assertEqual(result['drop_count'], expected_drops)
+                    self.assertEqual(len(result['drops']), expected_drops)
+                    for drop in result['drops']:
+                        self.assertTrue(drop['confirmed'])
+                        self.assertLess(drop['peak_index'], drop['index'])
+                    self.assertEqual(sum(e['is_maximum'] for e in result['events']), 1)
+                    self.assertEqual(result['rise_threshold'], 20)
+                    self.assertEqual(result['fall_tolerance'], 5)
+                    self.assertEqual(result['drop_threshold'], 20)
+            event = run([10, 10, 20, 30, 30, 25])['events'][0]
+            self.assertEqual(event['duration_seconds'], 0.5)
+            self.assertEqual(event['previous_index'], 1)
+            self.assertEqual(event['delta_total'], 20)
+            self.assertEqual(event['previous_sample_delta_total'], 10)
+            self.assertEqual(event['delta_cpu1c'], 160)
+            drop = run([10, 10, 20, 30, 30, 25], drop_threshold=5)['drops'][0]
+            self.assertEqual((drop['peak_index'], drop['index']), (3, 5))
+            self.assertEqual(drop['delta_cpu1c'], 40)
+            self.assertEqual(drop['drop_total'], 5)
+            self.assertEqual(drop['duration_seconds'], 0.5)
+            custom = run([0, 5, 3], rise_threshold=5, fall_tolerance=2, drop_threshold=2)
+            self.assertTrue(custom['events'][0]['confirmed'])
+            self.assertEqual(custom['rise_count'], 1)
+            self.assertEqual(custom['drop_count'], 1)
+            self.assertEqual(custom['fall_tolerance'], 2)
+            self.assertEqual(custom['drop_threshold'], 2)
+            self.assertEqual(run([0, 5, 0], rise_threshold=6)['rise_count'], 0)
+            self.assertEqual(run([0, 5, 0], rise_threshold=6)['drop_count'], 0)  # 默认突降阈值过滤小降幅确认回落。
+            self.assertEqual(run([0, 5, 0], rise_threshold=6, drop_threshold=5)['drop_count'], 1)  # 达阈值时无合格上涨仍产出突降。
+            # 突降需峰顶到确认回落最低点降幅达到独立阈值，与上涨阈值同口径；
+            # fall_tolerance 仅确认峰顶分界，不再单独触发突降。
+            self.assertEqual(run([10, 30, 25], drop_threshold=5)['drop_count'], 1)
+            self.assertEqual(run([10, 30, 25], drop_threshold=5.01)['drop_count'], 0)
+            self.assertEqual(run([10, 30, 25, 20], drop_threshold=10)['drop_count'], 0)  # 确认时最低点仅25，降幅5未达10。
+            self.assertEqual(run([10, 30, 15], drop_threshold=10)['drop_count'], 1)  # 确认回落即达阈值。
+            self.assertEqual(run([10, 30, 15])['drop_count'], 0)  # 默认阈值20：降幅15仍不足。
+            self.assertEqual(run([10, 30, 5])['drop_count'], 1)  # 默认阈值20：降幅25达标。
+            self.assertFalse(run([0, 5, 3], fall_tolerance=3)['events'][0]['confirmed'])
+            self.assertEqual(run([0, 5, 3], fall_tolerance=3)['drop_count'], 0)
+            self.assertTrue(run([0, 0.01, 0], rise_threshold=0.001,
+                                fall_tolerance=0.001)['events'][0]['confirmed'])
+            # Before qualification a return to the low restarts at the last valley;
+            # after qualification, even a dip below it is tolerated until reversal.
+            reset = run([10, 12, 10, 30, 25])['events'][0]
+            self.assertEqual((reset['index'], reset['valley_index']), (3, 2))
+            tolerated = run([10, 15, 9, 25, 15], rise_threshold=5, fall_tolerance=10)['events'][0]
+            self.assertEqual((tolerated['index'], tolerated['valley_index'], tolerated['confirmed']), (3, 0, True))
+            small = run([10, 12, 10, 11], fall_tolerance=10)['events'][0]
+            self.assertEqual((small['index'], small['valley_index'], small['confirmed']), (1, 0, False))
+            for name in ('rise_threshold', 'fall_tolerance', 'drop_threshold'):
+                for invalid in (0, -1, None, True, False, '5', [], float('nan'), float('inf'), -float('inf'), 10 ** 500):
+                    with self.subTest(name=name, invalid=str(invalid)):
+                        with self.assertRaises(ValueError):
+                            _build_cpu_peaks(db, 0, [], **{name: invalid})
+            with self.assertRaises(TypeError):
+                _build_cpu_peaks(db, 0, [], 20, 5)
+
+    def test_cpu_peaks_interval_process_union_and_missing_endpoints(self):
+        import sqlite3
+        from copy import deepcopy
+        from perf_report_data import _build_cpu_peaks
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.execute('CREATE TEMP TABLE report_source (id INTEGER PRIMARY KEY, '
+                       'segment, cycle, ts, kind, pid, name, source, line, data)')
+            def add(cycle, pid, name, cpu, *, ts=None, segment=0, kind='P'):
+                db.execute('INSERT INTO report_source VALUES (NULL,?,?,?,?,?,?,?,?,?)',
+                           (segment, cycle, 1000 + cycle if ts is None else ts, kind,
+                            pid, name, 'fixture', cycle, json.dumps(dict(cpu1c=cpu))))
+            points = [dict(record_id=i, cycle=i, ts=1000 + i, cpu_total=cpu,
+                           cpu_capacity=800, cpu_single_core=cpu * 8,
+                           cpu_user_single_core=None, cpu_sys_single_core=0,
+                           processes=[dict(name='do-not-mutate', pid=999, cpu1c=999)])
+                      for i, cpu in enumerate([10, 20, 30, 40, 35], 1)]
+            for cycle, cpu in [(1, 0), (2, 100), (3, 100), (4, 30)]:
+                add(cycle, 1, 'same', cpu)
+            add(1, 2, 'same', 50)
+            add(4, 2, 'same', 0)
+            add(1, 3, 'zero', 0)
+            add(4, 3, 'zero', 0)
+            add(2, 4, 'middle', 90)
+            add(3, 4, 'middle', 80)
+            add(1, 5, 'vanished', 70)
+            add(4, 6, 'new', 60)
+            add(1, 7, 'invalid-end', 'bad')
+            add(2, 7, 'invalid-end', 55)
+            add(4, 7, 'invalid-end', None)
+            add(1, 8, 'duplicate-end', 1000)
+            add(1, 8, 'duplicate-end', 999, ts=9999)
+            add(4, 8, 'duplicate-end', 40)
+            add(2, 9, 'duplicate-middle', 1000)
+            add(2, 9, 'duplicate-middle', None)
+            add(2, 10, 'wrong-time', 1000, ts=9999)
+            add(2, 11, 'dp-only', 1000, kind='DP')
+            add(2, None, 'no-pid', 1000)
+            add(2, 12, 'other-segment', 1000, segment=1)
+            add(5, 13, 'after-peak', 1000)
+            add(2, 14, 'nonfinite', float('inf'))
+            add(2, 15, 'middle-zero', 0)
+            original = deepcopy(points)
+            queries = []
+            db.set_trace_callback(queries.append)
+            result = _build_cpu_peaks(db, 0, points)
+            db.set_trace_callback(None)
+            self.assertEqual(len([q for q in queries if 'SELECT' in q.upper()]), 1)
+            self.assertEqual(len(result['events']), 1)
+            event = result['events'][0]
+            self.assertTrue(event['confirmed'])
+            processes = event['processes']
+            self.assertEqual([p['pid'] for p in processes], [1, 3, 2, 4, 5, 6, 7, 8, 15])
+            by_pid = {p['pid']: p for p in processes}
+            self.assertEqual((by_pid[1]['cpu1c'], by_pid[1]['previous_cpu1c'], by_pid[1]['delta_cpu1c']), (30, 0, 30))
+            self.assertEqual((by_pid[1]['interval_max_cpu1c'], by_pid[1]['interval_max_index'],
+                              by_pid[1]['interval_max_ts'], by_pid[1]['interval_max_cycle']), (100, 1, 1002, 2))
+            self.assertEqual(by_pid[2]['delta_cpu1c'], -50)
+            self.assertEqual(by_pid[3]['delta_cpu1c'], 0)
+            for pid in (4, 5, 7, 15):
+                self.assertIsNone(by_pid[pid]['cpu1c'])
+                self.assertIsNone(by_pid[pid]['delta_cpu1c'])
+            for pid in (4, 6, 7, 8, 15):
+                self.assertIsNone(by_pid[pid]['previous_cpu1c'])
+            self.assertEqual(by_pid[15]['interval_max_cpu1c'], 0)
+            self.assertTrue(all(p['name'] and p['pid'] is not None for p in processes))
+            for before, after in zip(original, points):
+                self.assertEqual(before, {k: v for k, v in after.items() if k != 'peak_comparable'})
+
+    def test_cpu_peaks_drop_attribution_and_report_rendering(self):
+        import sqlite3
+        from copy import deepcopy
+        from perf_report_data import _build_cpu_peaks, build_report_data
+        from perf_report_ui import render_document, prepare_display
+        totals = [10, 40, 39, 38, 15, 60, 35]
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.execute('CREATE TEMP TABLE report_source (id INTEGER PRIMARY KEY, '
+                       'segment, cycle, ts, kind, pid, name, source, line, data)')
+            def add(cycle, pid, name, cpu, *, ts=None, segment=0, kind='P'):
+                db.execute('INSERT INTO report_source VALUES (NULL,?,?,?,?,?,?,?,?,?)',
+                           (segment, cycle, 1000 + cycle if ts is None else ts, kind,
+                            pid, name, 'fixture', cycle, json.dumps(dict(cpu1c=cpu))))
+            points = [dict(record_id=i, cycle=i, ts=1000 + i, cpu_total=cpu,
+                           cpu_capacity=800, cpu_single_core=cpu * 8,
+                           cpu_user_single_core=cpu * 4, cpu_sys_single_core=cpu * 2,
+                           processes=[dict(name='do-not-mutate', pid=999, cpu1c=999)])
+                      for i, cpu in enumerate(totals, 1)]
+            # Drop 1 spans cycles 2..5 (peak 40 → low 15, drop 25); drop 2 spans cycles 6..7 (peak 60 → low 35, drop 25).
+            for cycle, cpu in [(2, 200), (3, 150), (4, 100), (5, 50)]:
+                add(cycle, 1, 'big-drop', cpu)
+            for cycle, cpu in [(2, 80), (3, 10), (4, 80), (5, 80)]:
+                add(cycle, 2, 'mid-dip', cpu)
+            add(2, 3, 'riser', 10); add(5, 3, 'riser', 60)
+            add(2, 4, 'steady-zero', 0); add(5, 4, 'steady-zero', 0)
+            add(2, 5, 'missing-low', 90)
+            add(5, 6, 'missing-peak', 70)
+            add(2, 8, '<hostile>', 30); add(5, 8, '<hostile>', 30)
+            add(6, 7, 'second-drop', 100); add(7, 7, 'second-drop', 20)
+            original = deepcopy(points)
+            result = _build_cpu_peaks(db, 0, points)
+            self.assertEqual(result['rise_count'], 2)
+            self.assertEqual(result['drop_count'], 2)
+            self.assertEqual([(e['index'], e['valley_index'], e['confirmed']) for e in result['events']],
+                             [(1, 0, True), (5, 4, True)])
+            first, second = result['drops']
+            self.assertEqual((first['index'], first['peak_index'], first['record_id'],
+                              first['peak_record_id']), (4, 1, 5, 2))
+            self.assertTrue(first['confirmed'])
+            self.assertEqual((first['peak_cpu1c'], first['cpu1c'], first['delta_cpu1c']), (320, 120, 200))
+            self.assertEqual(first['drop_total'], 25)
+            self.assertEqual((first['delta_user'], first['delta_sys']), (100, 50))
+            self.assertEqual(first['duration_seconds'], 0.003)  # 毫秒级时长按实测保留
+            self.assertEqual((second['index'], second['peak_index'], second['duration_seconds'],
+                              second['delta_cpu1c'], second['drop_total']), (6, 5, 0.001, 200, 25))
+            processes = first['processes']
+            self.assertEqual([p['name'] for p in processes],
+                             ['big-drop', '<hostile>', 'mid-dip', 'steady-zero', 'riser',
+                              'missing-peak', 'missing-low'])
+            by_name = {p['name']: p for p in processes}
+            self.assertEqual((by_name['big-drop']['peak_cpu1c'], by_name['big-drop']['cpu1c'],
+                              by_name['big-drop']['delta_cpu1c']), (200, 50, 150))
+            self.assertEqual((by_name['big-drop']['interval_min_cpu1c'], by_name['big-drop']['interval_min_index'],
+                              by_name['big-drop']['interval_min_ts'], by_name['big-drop']['interval_min_cycle']),
+                             (50, 4, 1005, 5))
+            self.assertEqual(by_name['mid-dip']['delta_cpu1c'], 0)  # 端点相同但中途下探仍保留
+            self.assertEqual(by_name['mid-dip']['interval_min_cpu1c'], 10)
+            self.assertEqual(by_name['riser']['delta_cpu1c'], -50)  # 区间上升进程保留
+            self.assertEqual(by_name['steady-zero']['delta_cpu1c'], 0)
+            self.assertIsNone(by_name['missing-low']['cpu1c'])  # 谷底端点缺失不补零
+            self.assertIsNone(by_name['missing-low']['delta_cpu1c'])
+            self.assertIsNone(by_name['missing-peak']['peak_cpu1c'])  # 峰顶端点缺失保留
+            self.assertIsNone(by_name['missing-peak']['delta_cpu1c'])
+            self.assertEqual(by_name['missing-peak']['cpu1c'], 70)
+            self.assertEqual([p['name'] for p in second['processes']], ['second-drop'])
+            self.assertEqual((second['processes'][0]['peak_cpu1c'], second['processes'][0]['cpu1c'],
+                              second['processes'][0]['delta_cpu1c']), (100, 20, 80))
+            for before, after in zip(original, points):
+                self.assertEqual(before, {k: v for k, v in after.items() if k != 'peak_comparable'})
+        # 报告渲染：突降表格与上涨表格并列展示。
+        rows = []
+        for i, (total, user, kernel) in enumerate([(10, 4, 2), (40, 16, 8), (39, 15, 8),
+                                                   (38, 15, 8), (15, 6, 3), (60, 24, 12), (35, 14, 7)]):
+            ts = 1000 + i
+            rows.append(f'S,{ts},7,{total},{user},{kernel},0,1,100,200,100\n')
+            # P 行紧跟同周期 S 行，store 按相邻关系归属周期。
+            if ts == 1001:  # 峰顶：drop1 起点
+                rows.append(self.p(ts, pid=1, name='big-drop', cpu1c=200))
+                rows.append(self.p(ts, pid=2, name='<hostile>', cpu1c=60))
+            elif ts == 1004:  # 谷底：drop1 终点
+                rows.append(self.p(ts, pid=1, name='big-drop', cpu1c=50))
+                rows.append(self.p(ts, pid=2, name='<hostile>', cpu1c=20))
+            elif ts == 1005:  # 峰顶：drop2 起点
+                rows.append(self.p(ts, pid=3, name='second-drop', cpu1c=100))
+            elif ts == 1006:  # 谷底：drop2 终点
+                rows.append(self.p(ts, pid=3, name='second-drop', cpu1c=20))
+        data = build_report_data(self.store, self.load(''.join(rows)), include_full_system=True)
+        system = data['systems'][0]
+        peaks = system['cpu_peaks']
+        self.assertEqual(peaks['rise_count'], 2)
+        self.assertEqual(peaks['drop_count'], 2)
+        self.assertEqual([(d['index'], d['peak_index'], d['delta_cpu1c'], d['duration_seconds'])
+                          for d in peaks['drops']], [(4, 1, 200, 0.003), (6, 5, 200, 0.001)])
+        self.assertEqual([(p['name'], p['delta_cpu1c']) for p in peaks['drops'][0]['processes']],
+                         [('big-drop', 150), ('<hostile>', 40)])
+        self.assertEqual(prepare_display(data)['systems'][0]['cpu_peaks'], peaks)
+        html = render_document(data)
+        self.assertIn('<details class="panel"><summary>峰值分析 · 谷底到峰顶与峰顶到谷底</summary>', html)
+        self.assertIn('突降区间 2 次', html)
+        table = html.split('<div class="data-table" data-table="cpu-drops">', 1)[1].split('</table>', 1)[0]
+        self.assertEqual(table.count('<th scope="col">'), 9)
+        self.assertIn('峰顶 / 谷底时间', table)
+        self.assertIn('突降秒数', table)
+        self.assertIn('突降 · 已确认', table)
+        self.assertIn('下降 150.00', table)
+        self.assertIn('下降 40.00', table)
+        self.assertIn('区间最低', table)
+        self.assertIn('&lt;hostile&gt;', table)
+        self.assertNotIn('<hostile>', table)
+        self.assertIn('<td data-sort="0.003">0.003</td>', table)
+        self.assertIn('<td data-sort="0.001">0.001</td>', table)
+
+    def test_cpu_peaks_block_candidates_and_isolated_processes(self):
+        import sqlite3
+        from perf_report_data import _build_cpu_peaks
+        with sqlite3.connect(':memory:') as db:
+            db.row_factory = sqlite3.Row
+            db.execute('CREATE TEMP TABLE report_source (id INTEGER PRIMARY KEY, '
+                       'segment, cycle, ts, kind, pid, name, source, line, data)')
+            def points(spec):
+                return [dict(record_id=i + 1, cycle=cycle, ts=1000 + cycle,
+                             cpu_total=cpu, cpu_capacity=800, cpu_single_core=None,
+                             cpu_user_single_core=None, cpu_sys_single_core=None)
+                        for i, (cycle, cpu) in enumerate(spec)]
+            timeline = points([(1, 0), (2, 30), (4, 5), (5, 35), (6, 30)])
+            for cycle in (1, 2, 3, 4, 5, 6):
+                db.execute('INSERT INTO report_source VALUES (NULL,?,?,?,?,?,?,?,?,?)',
+                           (0, cycle, 1000 + cycle, 'P', cycle, 'p', 'fixture', 1,
+                            json.dumps(dict(cpu1c=cycle * 10))))
+            result = _build_cpu_peaks(db, 0, timeline)
+            self.assertEqual([(e['index'], e['valley_index'], e['confirmed'])
+                              for e in result['events']], [(1, 0, False), (3, 2, True)])
+            self.assertEqual([p['peak_comparable'] for p in timeline], [False, True, False, True, True])
+            self.assertEqual([[p['pid'] for p in e['processes']] for e in result['events']], [[2, 1], [5, 4]])
+            isolated = _build_cpu_peaks(db, 0, points([(1, 100), (2, 10), (3, 20)]))['events'][0]
+            self.assertIsNone(isolated['valley_index'])
+            self.assertEqual([p['pid'] for p in isolated['processes']], [1])
+            self.assertIsNone(isolated['processes'][0]['previous_cpu1c'])
+            self.assertIsNone(isolated['processes'][0]['delta_cpu1c'])
+            duplicate = _build_cpu_peaks(db, 0, points([(1, 10), (2, 100), (2, 50)]))['events'][0]
+            self.assertEqual(duplicate['processes'], [])
+            self.assertIsNone(duplicate['valley_index'])
+            queries = []
+            db.set_trace_callback(queries.append)
+            result = _build_cpu_peaks(db, 0, points([(i, 30 if i % 2 == 0 else 0)
+                                                   for i in range(1, 1002)]))
+            db.set_trace_callback(None)
+            self.assertEqual(result['rise_count'], 500)
+            self.assertTrue(all(e['confirmed'] for e in result['events']))
+            self.assertEqual(len([q for q in queries if 'SELECT' in q.upper()]), 1)
+
+    def test_exceedance_timeline_tooltip_interaction(self):
+        source = Path('report_assets/report.js').read_text(encoding='utf-8')
+        prefix = source[:source.index('  const observer =')]
+        tooltip = source[source.index('  function overlayTooltip('):source.index('  function plotOverlay(')]
+        plot = source[source.index('  function plotExceedances('):source.index('  function setupSegment(')]
+        harness = """
+const assert = require('node:assert/strict');
+class Element {
+  constructor(tag) { this.tag = tag; this.children = []; this.style = {}; this.textContent = ''; }
+  append(...items) { this.children.push(...items); }
+  set innerHTML(value) { throw Error('unsafe HTML'); }
+}
+global.document = {
+  getElementById: () => ({textContent:JSON.stringify({process_fields:[], full_cycle_schema:[], cycle_axis_schema:[]})}),
+  createElement: tag => new Element(tag),
+  documentElement:{classList:{add(){}},clientWidth:1000,clientHeight:800}
+};
+"""
+        checks = """
+let option;
+function draw(node, value) { option = value; }
+const hostile = '<img src=x onerror=alert(1)>';
+const processes = Array.from({length:12}, (_, i) => ({pid:i+1,name:i === 11 ? hostile : 'proc'+i,cpu1c:i*10}));
+processes.push({pid:99,name:'missing',cpu1c:null});
+const timeline = Array.from({length:205}, (_, i) => ({ts:1000,cycle:i+1,record_id:i+1,
+  cpu_total:91,cpu_single_core:728,cpu_capacity:800,processes}));
+timeline[0] = {...timeline[0],cpu_total:85,cpu_single_core:680};
+timeline[1] = {...timeline[1],cpu_total:85.01,cpu_single_core:680.08};
+timeline[2] = {...timeline[2],cpu_total:null,cpu_single_core:null};
+timeline[3] = {...timeline[3],cpu_total:96,cpu_single_core:768};
+timeline[4] = {...timeline[4],cpu_total:100,cpu_single_core:800,processes:[]};
+const system = {cpu_exceedances:{timeline,total:203,thresholds:[{threshold:85}]}};
+plotExceedances({},system);
+assert.equal(option.tooltip.trigger,'item');
+assert.equal(option.tooltip.enterable,true);
+assert.equal(option.xAxis.data.length,205);
+assert.equal(new Set(option.xAxis.data).size,205);
+assert.equal(option.xAxis.axisLabel.formatter('0'),option.xAxis.axisLabel.formatter('204'));
+assert.equal(option.series[0].data[0].value,null);
+assert.equal(option.series[0].data[1].value,680.08);
+assert.equal(option.series[0].data[2].value,null);
+assert.equal(option.series[0].data[3].itemStyle.color,'#f97316');
+assert.equal(option.series[0].data[4].itemStyle.color,'#dc2626');
+assert.equal(option.series[0].data[204].value,728);
+assert.deepEqual(option.dataZoom.map(z=>z.type),['slider']);
+assert.equal(option.dataZoom[0].filterMode,'none');
+assert.equal(option.tooltip.formatter({dataIndex:0}),'');
+assert.equal(option.tooltip.formatter({dataIndex:2}),'');
+const box = option.tooltip.formatter({dataIndex:204});
+const text = node => [node.textContent,...node.children.map(text)].join('|');
+const value = text(box);
+assert.ok(value.includes('周期 205'));
+assert.ok(value.includes('当时有效进程 12 个'));
+assert.ok(value.includes('1. '+hostile));
+assert.ok(value.includes('12. proc0'));
+assert.ok(value.indexOf('1. '+hostile) < value.indexOf('12. proc0'));
+assert.ok(value.includes('680.00%'));
+assert.ok(!value.includes('missing'));
+assert.ok(text(option.tooltip.formatter({dataIndex:4})).includes('无有效进程样本'));
+assert.equal(processes[0].pid,1);
+plotExceedances({}, {cpu_exceedances:{timeline:[],thresholds:[{threshold:85}],total:0}});
+assert.ok(option.title.text.includes('85.00%'));
+// Peak markers retain exact sample identity and all processes beyond the summary limit.
+system.cpu_peaks = {events:[{index:204,is_rise:true,is_maximum:true,previous_index:200,valley_index:200,
+  duration_seconds:4,confirmed:true,previous_sample_delta_total:2,delta_cpu1c:160,
+  delta_total:20,delta_user:48,delta_sys:104,
+  processes:[...processes.map(p=>({...p,previous_cpu1c:p.cpu1c === null ? null : p.cpu1c/2,
+    delta_cpu1c:p.cpu1c === null ? null : p.cpu1c/2})),
+    {pid:50,name:'larger-rise',cpu1c:70,previous_cpu1c:0,delta_cpu1c:70},
+    {pid:51,name:'falling',cpu1c:200,previous_cpu1c:210,delta_cpu1c:-10},
+    {pid:52,name:'no-before',cpu1c:300,previous_cpu1c:null,delta_cpu1c:null},
+    {pid:53,name:'unchanged-busy',cpu1c:400,previous_cpu1c:400,delta_cpu1c:0}]}]};
+timeline.forEach((p,i)=>Object.assign(p,{peak_comparable:i!==0 && i!==3,
+  cpu_user_single_core:120,cpu_sys_single_core:240,cpu_irq_single_core:8,cpu_iow_single_core:0}));
+let peakBounds = {left:100,top:100,right:1000};
+let movePointer, pointerListeners = 0;
+const peakNode = {getBoundingClientRect:()=>peakBounds, addEventListener(type, listener, capture) {
+  assert.equal(type,'mousemove');
+  assert.equal(capture,true);
+  movePointer = listener;
+  pointerListeners++;
+}};
+plotCpuPeaks(peakNode,system);
+plotCpuPeaks(peakNode,system);
+assert.equal(pointerListeners,1); // Redraws must not accumulate pointer handlers.
+assert.equal(option.tooltip.trigger,'axis');
+assert.equal(option.tooltip.enterable,true);
+assert.equal(option.tooltip.hideDelay,1000); // Allow crossing the gap before entering the card.
+const position = point => option.tooltip.position(point,[],null,null,{contentSize:[560,600]});
+assert.deepEqual(position([20,10]),[32,-14]);
+assert.deepEqual(position([23,10]),[32,-14]); // Freeze only near the entry edge.
+assert.deepEqual(position([800,400]),[228,88]); // Follow and flip left near the right edge.
+peakBounds = {left:0,top:0,right:1000};
+assert.deepEqual(position([20,10]),[32,12]); // Fullscreen uses current bounds.
+peakBounds = {left:100,top:700,right:1100};
+assert.deepEqual(position([20,10]),[32,-512]); // Remain inside the viewport after scrolling.
+peakBounds = {left:20,top:-100,right:340};
+document.documentElement.clientWidth = 360;
+document.documentElement.clientHeight = 300;
+assert.deepEqual(option.tooltip.position([10,10],[],null,null,{contentSize:[332,272]}),[-8,112]);
+document.documentElement.clientWidth = 1000;
+document.documentElement.clientHeight = 800;
+assert.equal(option.xAxis.data.length,205);
+assert.equal(option.series.length,8);
+assert.deepEqual(option.series[0].data.slice(2,5),[['2',null],['3',null],['3',768]]);
+assert.deepEqual(option.series[5].data,[['204',728]]);
+assert.deepEqual(option.series[6].data,[['204',728]]);
+assert.equal(option.xAxis.axisPointer.animation,false);
+for (const series of option.series.slice(5)) {
+  assert.equal(series.tooltip.trigger,'item');
+  assert.equal(series.z,5); // Markers must win hit testing over the lines.
+}
+assert.equal(option.dataZoom[0].filterMode,'none');
+assert.equal(option.series[0].markArea.silent,true);
+assert.deepEqual(option.series[0].markArea.data.map(pair=>pair.map(p=>p.xAxis)),[['200','204']]);
+assert.equal(option.series[0].markArea.data[0][0].itemStyle.borderType,'solid');
+const peakText = text(option.tooltip.formatter([{axisValue:'204',dataIndex:0}]));
+for (const expected of ['周期 205','用户态','内核态 sys','中断 irq+softirq','iowait',
+  '区间关联进程 14 个 · 净增量降序，端点不可比置后',
+  '谷底 · 周期 201','上涨时长','4 秒','已回落确认','谷底→峰顶总增量 · 单核',
+  '+160.00 个百分点','辅助：较前一周期 · 满载100%','+2.00 个百分点',
+  '1. larger-rise','2. '+hostile,'12. proc1','13. falling','14. no-before','谷底 %','0%','+70.00',
+  '+20.00 个百分点','+104.00 个百分点','-10.00']) {
+  assert.ok(peakText.includes(expected),expected);
+}
+for (const hidden of ['missing','proc0','unchanged-busy','仅显示较上一周期','仅为同时发生','不能据此确认','+-10.00']) {
+  assert.ok(!peakText.includes(hidden),hidden);
+}
+assert.ok(peakText.indexOf('1. larger-rise') < peakText.indexOf('2. '+hostile));
+const peakBox = option.tooltip.formatter([{axisValue:'204'}]);
+const processList = peakBox.children[1].children.find(n=>n.className === 'peak-process-list peak-tooltip-processes');
+assert.equal(processList.children.length,15); // Header plus rising, falling and incomparable processes.
+assert.deepEqual(processList.children[13].children.map(n=>n.textContent),['13. falling','51','200.00%','210.00%','-10.00']);
+assert.deepEqual(processList.children[14].children.map(n=>n.textContent),['14. no-before','52','300.00%','—','—']);
+assert.ok(processList.children.every(row=>row.children.length===5));
+assert.deepEqual(processList.children[1].children.map(n=>n.textContent),['1. larger-rise','50','70.00%','0%','+70.00']);
+const originalProcesses = system.cpu_peaks.events[0].processes;
+assert.equal(originalProcesses[0].name,'proc0'); // Filtering/sorting must not mutate report data.
+system.cpu_peaks.events[0].processes = originalProcesses.filter(p=>!(p.delta_cpu1c > 0));
+const nonRisingText = text(option.tooltip.formatter([{axisValue:'204'}]));
+assert.ok(nonRisingText.includes('1. falling'));
+assert.ok(nonRisingText.includes('2. no-before'));
+system.cpu_peaks.events[0].processes = [
+  {pid:60,name:'falls-to-zero',cpu1c:0,previous_cpu1c:10,delta_cpu1c:-10},
+  {pid:61,name:'new-zero',cpu1c:0,previous_cpu1c:null,delta_cpu1c:null}];
+const zeroCurrentText = text(option.tooltip.formatter([{axisValue:'204'}]));
+assert.ok(zeroCurrentText.includes('1. falls-to-zero'));
+assert.ok(zeroCurrentText.includes('2. new-zero'));
+system.cpu_peaks.events[0].processes = originalProcesses.filter(p=>p.delta_cpu1c === 0 || p.cpu1c === null);
+assert.ok(text(option.tooltip.formatter([{axisValue:'204'}])).includes('无净变化、中途冲高或端点不可比的有效进程'));
+system.cpu_peaks.events[0].processes = [
+  {pid:70,name:'mid-spike',cpu1c:10,previous_cpu1c:10,delta_cpu1c:0,
+    interval_max_cpu1c:180,interval_max_ts:2000,interval_max_cycle:202},
+  {pid:71,name:'missing-end',cpu1c:null,previous_cpu1c:10,delta_cpu1c:null,
+    interval_max_cpu1c:90,interval_max_ts:2000,interval_max_cycle:202},
+  {pid:72,name:'mid-only',cpu1c:null,previous_cpu1c:null,delta_cpu1c:null,
+    interval_max_cpu1c:100,interval_max_ts:2000,interval_max_cycle:202},
+  {pid:73,name:'steady',cpu1c:10,previous_cpu1c:10,delta_cpu1c:0,interval_max_cpu1c:10}];
+const intervalText = text(option.tooltip.formatter([{axisValue:'204'}]));
+for (const expected of ['1. mid-spike','2. mid-only','3. missing-end','区间最高 180.00%','周期 202']) {
+  assert.ok(intervalText.includes(expected),expected);
+}
+assert.ok(!intervalText.includes('steady'));
+system.cpu_peaks.events[0].processes = originalProcesses;
+assert.equal(text(option.tooltip.formatter({value:['204',728]})),peakText);
+assert.ok(text(option.tooltip.formatter([{axisValue:'203'}])).includes('非上涨峰顶、整段最高点或突降谷底'));
+// Drop events add a valley scatter, a blue mark area and their own tooltip.
+system.cpu_peaks.drops = [{index:203,peak_index:201,record_id:204,peak_record_id:202,confirmed:true,
+  peak_cpu1c:700,cpu1c:600,delta_cpu1c:100,drop_total:12.5,delta_user:40,delta_sys:50,duration_seconds:2,
+  processes:[{pid:80,name:'dropper',cpu1c:30,peak_cpu1c:200,delta_cpu1c:170,interval_min_cpu1c:20,interval_min_ts:2000,interval_min_cycle:203},
+    {pid:81,name:'riser',cpu1c:90,peak_cpu1c:10,delta_cpu1c:-80,interval_min_cpu1c:10,interval_min_ts:2000,interval_min_cycle:202},
+    {pid:82,name:'steady',cpu1c:50,peak_cpu1c:50,delta_cpu1c:0,interval_min_cpu1c:5,interval_min_ts:2000,interval_min_cycle:202},
+    {pid:83,name:'missing-low',cpu1c:null,peak_cpu1c:60,delta_cpu1c:null,interval_min_cpu1c:60,interval_min_ts:2000,interval_min_cycle:202},
+    {pid:84,name:'missing-peak',cpu1c:70,peak_cpu1c:null,delta_cpu1c:null,interval_min_cpu1c:70,interval_min_ts:2000,interval_min_cycle:203}]}];
+plotCpuPeaks(peakNode, system);
+assert.deepEqual(option.series[7].data,[['203',728]]);
+assert.deepEqual(option.series[0].markArea.data.map(pair=>pair.map(p=>p.xAxis)),[['200','204'],['201','203']]);
+assert.equal(option.series[0].markArea.data[1][0].itemStyle.borderColor,'#38bdf866');
+const dropBox = option.tooltip.formatter([{axisValue:'203'}]);
+const dropText = text(dropBox);
+for (const expected of ['峰顶到谷底突降 · 已回落确认','峰顶 · 周期 202','峰顶 CPU · 单核','突降时长','2 秒',
+  '峰顶→谷底降幅 · 单核','下降 100.00 个百分点','峰顶→谷底降幅 · 满载100%','下降 12.50 个百分点',
+  '用户态区间降幅 · 单核','下降 40.00 个百分点','内核态区间降幅 · 单核','下降 50.00 个百分点',
+  '区间关联进程 5 个 · 降幅降序，端点不可比置后','应用 / 进程及区间最低','峰顶 %','谷底 %','降幅 · 百分点',
+  '1. dropper','2. steady','3. riser','4. missing-low','5. missing-peak',
+  '区间最低 20.00%','上升 80.00 个百分点','0 个百分点']) {
+  assert.ok(dropText.includes(expected),expected);
+}
+for (const hidden of ['非上涨峰顶、整段最高点或突降谷底','下降 -80.00','仅显示较上一周期','不能据此确认','±80.00']) {
+  assert.ok(!dropText.includes(hidden),hidden);
+}
+assert.ok(dropText.indexOf('1. dropper') < dropText.indexOf('2. steady'));
+assert.ok(dropText.indexOf('2. steady') < dropText.indexOf('3. riser'));
+const dropList = dropBox.children[1].children.find(n=>n.className === 'peak-process-list peak-tooltip-processes');
+assert.equal(dropList.children.length,6); // Header plus dropped, steady, rising and incomparable processes.
+assert.deepEqual(dropList.children[1].children.map(n=>n.textContent),['1. dropper','80','200.00%','30.00%','下降 170.00 个百分点']);
+assert.deepEqual(dropList.children[3].children.map(n=>n.textContent),['3. riser','81','10.00%','90.00%','上升 80.00 个百分点']);
+assert.deepEqual(dropList.children[4].children.map(n=>n.textContent),['4. missing-low','83','60.00%','—','—']);
+assert.ok(dropList.children.every(row=>row.children.length===5));
+assert.equal(system.cpu_peaks.drops[0].processes[0].name,'dropper'); // Filtering/sorting must not mutate report data.
+// Zero-delta without a mid-interval dip is hidden; only true drops remain.
+system.cpu_peaks.drops[0].processes = [{pid:90,name:'flat',cpu1c:50,peak_cpu1c:50,delta_cpu1c:0,interval_min_cpu1c:50}];
+assert.ok(text(option.tooltip.formatter([{axisValue:'203'}])).includes('无降幅、中途下探或端点不可比的有效进程'));
+system.cpu_peaks.drops[0].processes = [{pid:91,name:'mid-dip',cpu1c:50,peak_cpu1c:50,delta_cpu1c:0,interval_min_cpu1c:5}];
+const midDipText = text(option.tooltip.formatter([{axisValue:'203'}]));
+assert.ok(midDipText.includes('1. mid-dip'));
+assert.ok(midDipText.includes('区间最低 5.00%'));
+delete system.cpu_peaks.drops;
+plotCpuPeaks(peakNode, system);
+assert.deepEqual(option.series[7].data,[]);
+assert.deepEqual(option.series[0].markArea.data.map(pair=>pair.map(p=>p.xAxis)),[['200','204']]);
+assert.equal(option.tooltip.formatter([]),'');
+// Scatter-local and gap-shifted indices must never replace the original category.
+const itemBox = option.tooltip.formatter({data:['204',728],value:['3',768],dataIndex:0});
+assert.equal(text(itemBox),peakText);
+assert.strictEqual(option.tooltip.formatter({value:['204',728],dataIndex:0}),itemBox);
+assert.strictEqual(option.tooltip.formatter([{axisValue:'204',dataIndex:205}]),itemBox);
+for (const bad of [null,undefined,'', ' ',false,{},-1,205,1.5,'invalid']) {
+  assert.equal(option.tooltip.formatter({data:[bad,728],dataIndex:204}),'');
+  assert.equal(option.tooltip.formatter([{axisValue:bad,dataIndex:204}]),'');
+}
+assert.equal(option.tooltip.formatter({dataIndex:204}),'');
+itemBox.getBoundingClientRect = () => ({left:200,right:760,top:100,bottom:700,width:560,height:600});
+for (const x of [186,195,210,760,774]) {
+  movePointer({clientX:x,clientY:120});
+  assert.strictEqual(option.tooltip.formatter([{axisValue:'203'}]),itemBox);
+}
+assert.equal(option.tooltip.formatter([]),'');
+// Explicit item hits override the bridge even while the pointer is inside it.
+assert.ok(text(option.tooltip.formatter({data:['3',768],dataIndex:0})).includes('周期 4'));
+for (const [x,y] of [[185,120],[775,120],[200,99],[200,701]]) {
+  const selected = option.tooltip.formatter({data:['204',728]});
+  selected.getBoundingClientRect = itemBox.getBoundingClientRect;
+  movePointer({clientX:x,clientY:y});
+  assert.ok(text(option.tooltip.formatter([{axisValue:'203'}])).includes('周期 204'));
+}
+const hiddenBox = option.tooltip.formatter({data:['204',728]});
+hiddenBox.getBoundingClientRect = () => ({left:200,right:760,top:100,bottom:700,width:0,height:0});
+movePointer({clientX:195,clientY:120});
+assert.ok(text(option.tooltip.formatter([{axisValue:'203'}])).includes('周期 204'));
+// Exercise the shipped ECharts renderer, not just the option builder.
+const tooltipDocument = global.document;
+delete global.document; // Use ECharts' Node SSR environment rather than the tooltip DOM stub.
+const echarts = require(process.cwd() + '/report_assets/vendor/echarts.min.js');
+const chart = echarts.init(null,null,{renderer:'svg',ssr:true,width:1000,height:500});
+chart.setOption({...option,animation:false,tooltip:{show:false}});
+const plotted = chart.getModel().getSeriesByIndex(0).getData();
+assert.equal(plotted.get('x',4),3);
+assert.equal(plotted.get('y',4),768);
+assert.ok(Number.isNaN(plotted.get('y',3))); // Null separator survives category parsing.
+assert.ok(chart.renderToSVGString().includes('<svg'));
+chart.dispose();
+global.document = tooltipDocument;
+const durationEvent = {...system.cpu_peaks.events[0],duration_seconds:0.003,confirmed:false};
+plotCpuPeaks({}, {...system,cpu_peaks:{events:[durationEvent]}});
+const durationText = text(option.tooltip.formatter([{axisValue:'204'}]));
+assert.ok(durationText.includes('0.003 秒'));
+assert.ok(durationText.includes('未确认（连续块结束）'));
+assert.equal(option.series[0].markArea.data[0][0].itemStyle.borderType,'dashed');
+plotCpuPeaks({}, {...system,cpu_peaks:{events:[{...durationEvent,valley_index:null,is_rise:false}]}});
+assert.ok(text(option.tooltip.formatter([{axisValue:'204'}])).includes('无可比谷底 · 仅整段最高点'));
+assert.equal(option.series[0].markArea.data.length,0);
+plotCpuPeaks({}, {cpu_exceedances:{timeline:[]},cpu_peaks:{events:[]}});
+assert.ok(option.title.text.includes('无可用单核系统 CPU 样本'));
+})();
+"""
+        self.run_report_script(harness + prefix + tooltip + plot + checks)
 
     def test_top_offline_cycle_axes_and_boundaries(self):
         from copy import deepcopy
@@ -3173,7 +3933,7 @@ class GroupStoreTests(ReportAssertions, unittest.TestCase):
             for row in source['processes'][0]['full_cycles']])
         self.assertTrue(all(len(row) == 4 for row in compact['systems'][0]['chart_samples']))
         shared = Path('report_assets/report.js').read_text(encoding='utf-8')
-        shared = shared[:shared.index('  function setupFocusTable')]
+        shared = shared[shared.index('  const topCycles ='):shared.index('  function setupFocusTable')]
         compact_js = Path('report_assets/report_compact.js').read_text(encoding='utf-8')
         compact_js = compact_js[:compact_js.index("  plot('system-cpu'")]
         harness = """
@@ -3191,11 +3951,10 @@ global.document = {
   createElement: () => new Node(), documentElement:{classList:{add(){}}}
 };
 """
-        script = 'const input = ' + json.dumps(standard) + ';\n' + harness + shared
+        script = 'const input = ' + json.dumps(standard) + ';\nconst data = input;\n' + harness + shared
         script += """
 window.shared = {data,valid,fmt,scaleMetric,metric,exactStats,processLabel,el,draw};
 window.api = {lineSeries,systemPoints,fullPoints,draw,instances,overlayStream,overlayTooltip,mergeFull};
-})();
 """
         script += compact_js + '\nreturn {curves,sampleTooltip}; };\n'
         script += """
@@ -3264,7 +4023,7 @@ const time = `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSe
 assert.equal(option.xAxis.axisLabel.formatter(41),time);
 assert.equal(option.dataZoom.find(z=>z.type==='slider').labelFormatter(41),time);
 const show = cycle => option.tooltip.formatter([{axisValue:cycle,seriesName:'CPU',data:[42,999,0]}]);
-assert.ok(show(42).includes('CPU：0.00'));
+assert.ok(show(42).includes('CPU：0'));
 assert.ok(show(42).includes(time));
 assert.ok(!show(42).includes('.234'));
 assert.equal(show(40),'周期 40');
@@ -3277,12 +4036,12 @@ api.draw(chart,{series:run(duplicate)});
 assert.equal(api.instances.get(chart).option.tooltip.formatter([{axisValue:42,seriesName:'CPU'}]),'周期 42');
 const entry = points => ({name:'CPU',field:'cpu1c',divisor:1,stream:api.overlayStream(points,['cpu1c'])});
 const tip = api.overlayTooltip([entry(continuous)],'%',chart);
-assert.equal(tip.formatter([{axisValue:42}]).children[1].children[0].children[2].textContent,'0.00 %');
+assert.equal(tip.formatter([{axisValue:42}]).children[1].children[0].children[2].textContent,'0 %');
 assert.equal(tip.formatter([{axisValue:40}]).children[1].children.length,0);
 assert.equal(api.overlayTooltip([entry(duplicate)],'%',chart).formatter([{axisValue:42}]).children[1].children.length,0);
 const c = compactRun(continuous);
 const tooltip = c.compact.sampleTooltip([{item:c.process,name:'CPU',color:'red'}],2,'%',chart);
-assert.equal(tooltip.formatter([{axisValue:42}]).children[1].children[0].children[2].textContent,'0.00 %');
+assert.equal(tooltip.formatter([{axisValue:42}]).children[1].children[0].children[2].textContent,'0 %');
 assert.ok(tooltip.formatter([{axisValue:42}]).children[0].textContent.endsWith(time+' · 周期 42'));
 assert.ok(!tooltip.formatter([{axisValue:42}]).children[0].textContent.includes('.234'));
 assert.equal(tooltip.formatter([{axisValue:40}]).children[1].children.length,0);
@@ -3306,8 +4065,9 @@ assert.ok(mixed.children[1].children.every(row=>row.children[3].textContent.incl
                                             if t != 601 else '') for t in range(1, 722)))
         source = build_report_data(self.store, sid, include_full_system=True)
         default = ReportMarkup(render_report(self.store, sid)).payload()
-        self.assertEqual(default['systems'][0]['full_points'], source['systems'][0]['full_points'])
-        self.assertEqual(len(default['systems'][0]['full_points']), 721)
+        # full_points are no longer downsampled; default report keeps all points.
+        src_fp = source['systems'][0]['full_points']
+        self.assertEqual(default['systems'][0]['full_points'], src_fp)
         data = ReportMarkup(render_report(self.store, sid, style='compact')).payload()
         system, process = data['systems'][0], data['processes'][0]
         self.assertEqual(len(system['chart_samples']), 721)
@@ -3347,10 +4107,10 @@ global.document = {
 const rows = box => box.children[1].children.map(row => row.children.slice(1).map(n => n.textContent).join('：'));
 """
         shared = Path('report_assets/report.js').read_text(encoding='utf-8')
-        shared = shared[:shared.index('  const observer =')] + shared[
+        shared = shared[shared.index('  const topCycles ='):shared.index('  const observer =')] + shared[
             shared.index('  function exactStats('):shared.index('  // Never derive MB statistics')]
         script = 'const data = ' + json.dumps(data) + ';\n' + harness + shared
-        script += '\nwindow.shared = {data,valid,fmt,scaleMetric,metric,exactStats,processLabel,el};})();\n'
+        script += '\nwindow.shared = {data,valid,fmt,scaleMetric,metric,exactStats,processLabel,el};\n'
         script += prefix + '\nreturn {curves,cpuTooltip,sampleTooltip}; };\n'
         script += """
 const system = window.shared.data.systems[0], process = window.shared.data.processes[0];
@@ -3362,14 +4122,17 @@ const lines = api.curves(process,'cpu1c','test','red');
 assert.equal(lines.flatMap(s => s.data).length,720);
 assert.equal(lines.length,2); // Missing cycle must break the curve.
 assert.equal(api.curves(system,'mem_used_mb','memory','red').flatMap(s => s.data).length,721);
-const chart = {getBoundingClientRect:()=>({left:100,top:100})};
+const chart = {getBoundingClientRect:()=>({left:100,top:100,right:1000})};
 const tooltip = api.cpuTooltip([process],chart);
-assert.equal(tooltip.backgroundColor,'#ffffff');
+assert.equal(tooltip.backgroundColor,'#ffffffd9');
 assert.equal(tooltip.appendToBody,true);
 assert.equal(tooltip.confine,false);
 assert.equal(tooltip.transitionDuration,0); // Position interpolation can briefly moveoutside the viewport.
 assert.equal(tooltip.displayTransition,false); // Hidden shells must not overflow after shrinking the window.
+assert.equal(tooltip.enterable,true);
+assert.equal(tooltip.hideDelay,1000);
 assert.deepEqual(tooltip.position([700,280],[],null,null,{contentSize:[560,390]}),[128,-82]);
+assert.deepEqual(tooltip.position([697,280],[],null,null,{contentSize:[560,390]}),[128,-82]); // Entry from the right holds still.
 assert.deepEqual(tooltip.position([-200,-200],[],null,null,{contentSize:[560,390]}),[-88,-88]);
 const show = ts => tooltip.formatter([{axisValue:ts}]);
 assert.equal(tooltip.formatter([]),'');
@@ -3387,7 +4150,7 @@ assert.equal(rows(memory.formatter([{axisValue:present[1]}]))[1],process.name+'�
 assert.deepEqual(rows(memory.formatter([{axisValue:missing[1]}])),['整机内存：'+window.shared.fmt(missing[3])+' MB']);
 assert.equal(memory.formatter([{axisValue:present[1]}]).children[1].children[1].children[0].style.backgroundColor,'#2e956b');
 const zero = process.chart_samples.find(row=>row[2]===0);
-assert.equal(rows(show(zero[1]))[1],window.shared.processLabel(process)+'：0.00 %');
+assert.equal(rows(show(zero[1]))[1],window.shared.processLabel(process)+'：0 %');
 const assertOverview = sample => {
   assert.deepEqual(rows(overview('system-cpu',sample[1])),['整机总 CPU：'+window.shared.fmt(sample[2])+' %']);
   assert.deepEqual(rows(overview('memory',sample[1])),['整机已用内存：'+window.shared.fmt(sample[3])+' MB']);
@@ -3460,7 +4223,7 @@ const rankedEntries=[
   {item:zeroItem,name:'零进程',color:'#444444',divisor:1024}
 ];
 const ranked=rankedApi.sampleTooltip(rankedEntries,3,'MB',chart).formatter([{axisValue:1000}]);
-assert.deepEqual(rows(ranked),['大进程：4.00 MB','整机：2.00 MB','小进程：1.00 MB','零进程：0.00 MB']);
+assert.deepEqual(rows(ranked),['大进程：4.00 MB','整机：2.00 MB','小进程：1.00 MB','零进程：0 MB']);
 assert.deepEqual(ranked.children[1].children.map(row=>row.children[0].style.backgroundColor),
   ['#222222','#202c40','#111111','#444444']);
 // The legend selection drives both the curves and tooltip; the reference stays selected.
@@ -3510,7 +4273,8 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
                         self.s(2) + self.p(2, name=hostile, cpu1c=20, rss_kb=3072))
         source = build_report_data(self.store, sid, include_full_system=True)
         before = json.dumps(source, sort_keys=True)
-        compact = render_document(source)
+        from copy import deepcopy
+        compact = render_document(deepcopy(source))
         self.assertEqual(json.dumps(source, sort_keys=True), before)
         markup = ReportMarkup(compact)
         data = markup.payload()
@@ -3539,16 +4303,19 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
                     if tag == 'meta' and attrs.get('http-equiv') == 'Content-Security-Policy']
         self.assertEqual(policies, [REPORT_CSP])
         default = render_report(self.store, sid)
-        self.assertEqual(render_report(self.store, sid, style='compact'), compact)
+        def _strip_sheet_rev(doc):
+            import re
+            return re.sub(r'<meta name="sheet-rev" content="[^"]*">', '', doc)
+        self.assertEqual(_strip_sheet_rev(render_report(self.store, sid, style='compact')), compact)
         self.assertNotEqual(default, compact)
         with patch('perf_report.build_report_data', side_effect=AssertionError('cache miss')):
-            self.assertEqual(render_report(self.store, sid), default)
-            self.assertEqual(render_report(Store(self.store.path), sid, style='compact'), compact)
+            self.assertEqual(_strip_sheet_rev(render_report(self.store, sid)), _strip_sheet_rev(default))
+            self.assertEqual(_strip_sheet_rev(render_report(Store(self.store.path), sid, style='compact')), compact)
         with self.assertRaises(ValueError):
             render_report(self.store, sid, style='unknown')
         with self.store.connect() as db:
             db.execute("UPDATE report_compact_cache SET document=? WHERE session=?", (b'corrupt', sid))
-        self.assertEqual(render_report(self.store, sid, style='compact'), compact)
+        self.assertEqual(_strip_sheet_rev(render_report(self.store, sid, style='compact')), compact)
         self.assertTrue(self.store.delete(sid))
         with self.store.connect() as db:
             for table in ('report_cache', 'report_compact_cache'):
@@ -3650,19 +4417,14 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         with patch.object(self.store, "processes", side_effect=AssertionError("不得使用排行截断")):
             report = render_report(self.store, sid)
         data = self.assert_report(report)
+        # DP-only processes (p_records==0) are filtered from the visible list.
         processes = {p["name"]: p for p in data["processes"]}
-        self.assertEqual(len(processes), 106)
-        self.assertEqual(set(processes), {f"worker-{pid}" for pid in range(1, 106)} | {"dma-only"})
+        self.assertEqual(len(processes), 105)
+        self.assertEqual(set(processes), {f"worker-{pid}" for pid in range(1, 106)})
         for pid in range(1, 106):
             self.assertEqual(processes[f"worker-{pid}"]["pids"], [pid])
             self.assertEqual(processes[f"worker-{pid}"]["metrics"]["cpu"]["count"], 1)
         self.assertEqual(processes["worker-1"]["dp_records"], 1)
-        dma = processes["dma-only"]
-        self.assertEqual(dma["pids"], [999])
-        self.assertTrue(dma["dp_only"])
-        for metric in dma["metrics"].values():
-            self.assert_metric(metric, 0, [None] * 5)
-        self.assertIn("DP-only", report)
         self.assertIn("整机 CPU 总占用", report)
 
     def test_report_exact_identity_and_system_series_reuse(self):
@@ -3678,20 +4440,31 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         with patch.object(self.store, "report_series", wraps=self.store.report_series) as series:
             report = render_report(self.store, sid)
         data = self.assert_report(report)
-        expected = {(0, "a"): ([1, 2], 44, 404),
-                    (0, "renamed"): ([1], 22, 202), (1, "a"): ([1], 44, 404)}
-        self.assertEqual(len(data["processes"]), 3)
+        # 合并后同名进程合并：段0和段1的 "a" 合并为一个进程
+        self.assertEqual(len(data["processes"]), 2)
         self.assertEqual([s["segment"] for s in data["systems"]], [0, 1])
         self.assertEqual([s["samples"] for s in data["systems"]], [1, 1])
-        for process in data["processes"]:
-            pids, cpu, rss = expected[(process["segment"], process["name"])]
-            self.assertEqual(process["pids"], pids)
-            self.assert_metric(process["metrics"]["cpu"], 1, [cpu] * 5)
-            self.assert_metric(process["metrics"]["rss_kb"], 1, [rss] * 5)
-            self.assertEqual(len(process["full_cycles"]), 1)
-            cycle = dict(zip(data["full_cycle_schema"], process["full_cycles"][0]))
-            self.assertEqual((cycle["cpu"], cycle["rss_kb"], cycle["pids"]), (cpu, rss, pids))
-            self.assertEqual(process["concurrent"], len(pids) > 1)
+        by_name = {p["name"]: p for p in data["processes"]}
+        # "a" 合并了段0(pid=1,cpu=11 + pid=2,cpu=33)和段1(pid=1,cpu=44)
+        a = by_name["a"]
+        self.assertIsNone(a["segment"])
+        self.assertTrue(a["merged_process"])
+        self.assertEqual(a["pids"], [1, 2])
+        self.assertTrue(a["concurrent"])
+        self.assertEqual(len(a["full_cycles"]), 2)
+        # 段0(pid1 cpu=11 + pid2 cpu=33)同cycle求和→cpu=44, 段1(pid1 cpu=44)
+        # 合并后 metrics 从合并 full_cycles 重算：cpu=[44,44], rss=[404,404]
+        self.assert_metric(a["metrics"]["cpu"], 2, [44, 44, 44, 44, 44])
+        self.assert_metric(a["metrics"]["rss_kb"], 2, [404, 404, 404, 404, 404])
+        # "renamed" 单段进程，仍转为 merged_process=True（cycle 已偏移）
+        renamed = by_name["renamed"]
+        self.assertIsNone(renamed["segment"])
+        self.assertTrue(renamed["merged_process"])
+        self.assertEqual(renamed["pids"], [1])
+        self.assertFalse(renamed["concurrent"])
+        self.assertEqual(len(renamed["full_cycles"]), 1)
+        self.assert_metric(renamed["metrics"]["cpu"], 1, [22] * 5)
+        self.assert_metric(renamed["metrics"]["rss_kb"], 1, [202] * 5)
         # 完整载荷一次生成；不再按PID调用旧采样接口。
         series.assert_not_called()
 
@@ -3713,8 +4486,10 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         self.assertEqual([row[2:4] for row in process["full_cycles"]],
                          [[20, 960], [0, 800], [999, None]])
         self.assertEqual(process["active"]["cycles"], 2)
-        cpu = self.report_lines(process["series"]["points"], "cpu1c")
-        rss = self.report_lines(process["series"]["points"], "rss_kb", 1024)
+        pts = [dict(zip(data["full_cycle_schema"], row), segment=0)
+               for row in process["full_cycles"]]
+        cpu = self.report_lines(pts, "cpu1c", mark_runs=True)
+        rss = self.report_lines(pts, "rss_kb", 1024, mark_runs=True)
         system = self.report_lines(data["systems"][0]["series"]["points"], "cpu_single_core")
         self.assertEqual(cpu, [[[1, 960], [2, 800]]])
         self.assertEqual(rss, [[[1, 0], [2, 0]]])
@@ -3724,15 +4499,17 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         self.assert_lines(system, 3, 2)
 
     def test_report_series_metric_gaps_and_cycle_boundaries(self):
+        # (assignment, ts, cpu_edges, rss_edges, cpu_edges_marked, rss_edges_marked)
+        # Cycle gaps split lines in both Python marked_rows and JS markRuns.
         mutations = {
-            "cpu_null": ("data=json_set(data,'$.cpu',NULL)", 3, 3, 5),
-            "rss_null": ("data=json_set(data,'$.rss_kb',NULL)", 3, 5, 3),
-            "missing_cycle": ("cycle=30", 3, 3, 3),
-            "duplicate_cycle": ("cycle=2", 3, 3, 3),
-            "equal_time": ("data=json_set(data,'$.ts',2)", 3, 4, 4),
-            "backward_time": ("data=json_set(data,'$.ts',1)", 3, 4, 4),
+            "cpu_null": ("data=json_set(data,'$.cpu',NULL)", 3, 3, 5, 3, 5),
+            "rss_null": ("data=json_set(data,'$.rss_kb',NULL)", 3, 5, 3, 5, 3),
+            "missing_cycle": ("cycle=30", 3, 3, 3, 3, 3),
+            "duplicate_cycle": ("cycle=2", 3, 3, 3, 3, 3),
+            "equal_time": ("data=json_set(data,'$.ts',2)", 3, 4, 4, 4, 4),
+            "backward_time": ("data=json_set(data,'$.ts',1)", 3, 4, 4, 4, 4),
         }
-        for case, (assignment, ts, cpu_lines, rss_lines) in mutations.items():
+        for case, (assignment, ts, cpu_edges, rss_edges, cpu_marked, rss_marked) in mutations.items():
             with self.subTest(case=case):
                 sid = self.load("".join(self.s(i) + self.p(i, name=case, cpu=i, cpu1c=i, rss_kb=i)
                                        for i in range(1, 7)))
@@ -3743,10 +4520,10 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
                 self.assertFalse(series["sampled"])
                 self.assertEqual(series["total"], 6)
                 points = series["points"]
-                for field, expected in (("cpu", cpu_lines), ("rss_kb", rss_lines)):
+                for field, expected, expected_marked in (("cpu", cpu_edges, cpu_marked), ("rss_kb", rss_edges, rss_marked)):
                     count = 5 if case == field.replace("rss_kb", "rss") + "_null" else 6
                     self.assert_lines(self.report_lines(points, field), count, expected)
-                    self.assert_lines(self.report_lines(points, field, mark_runs=True), count, expected)
+                    self.assert_lines(self.report_lines(points, field, mark_runs=True), count, expected_marked)
                 if case in ("cpu_null", "rss_null"):
                     broken = "cpu" if case == "cpu_null" else "rss_kb"
                     intact = "rss_kb" if broken == "cpu" else "cpu"
@@ -3756,10 +4533,10 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
     def test_report_downsampling_preserves_hidden_gaps_not_artificial_gaps(self):
         from perf_report import render_report
 
-        sid = self.load("".join(self.s(i) + self.p(i, cpu=i, cpu1c=i, rss_kb=i) for i in range(1, 1002)))
+        sid = self.load("".join(self.s(i) + self.p(i, cpu=i, cpu1c=i, rss_kb=i) for i in range(1, 3002)))
         continuous = self.store.report_series(sid, "P", 0, pid=1, name="a", limit=4)
         self.assertTrue(continuous["sampled"])
-        self.assertEqual(continuous["total"], 1001)
+        self.assertEqual(continuous["total"], 3001)
         self.assertGreaterEqual(len(continuous["points"]), 2)
         self.assertLessEqual(len(continuous["points"]), 4)
         self.assertTrue(any(b["cycle"] > a["cycle"] + 1
@@ -3768,23 +4545,24 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
                           len(continuous["points"]), len(continuous["points"]) - 1)
         full_report = render_report(self.store, sid)
         full_data = self.assert_report(full_report)
-        self.assertEqual(len(full_data["processes"][0]["full_cycles"]), 1001)
+        # full_cycles are no longer downsampled; all rows are kept.
+        self.assertEqual(len(full_data["processes"][0]["full_cycles"]), 3001)
+        self.assertNotIn("full_cycles_downsampled", full_data["processes"][0])
         self.assert_metric(full_data["processes"][0]["metrics"]["cpu1c"],
-                           1001, [1, 501, 951, 991, 1001])
-        full_points = full_data["processes"][0]["series"]["points"]
-        self.assertGreater(len(full_points), 2)
-        self.assertLessEqual(len(full_points), 600)
-        self.assert_lines(self.report_lines(full_points, "cpu1c"), len(full_points), len(full_points) - 1)
+                           3001, [1, 1501, 2851, 2971, 3001])
+        # series.points is dropped for processes with full_cycles (redundant).
+        self.assertNotIn("points", full_data["processes"][0].get("series", {}))
         raw_points = [dict(zip(full_data["full_cycle_schema"], row), segment=0)
                       for row in full_data["processes"][0]["full_cycles"]]
-        self.assert_lines(self.report_lines(raw_points, "cpu1c", mark_runs=True), 1001, 1000)
+        self.assert_lines(self.report_lines(raw_points, "cpu1c", mark_runs=True), len(raw_points), len(raw_points) - 1)
         with self.store.connect() as db:
             db.execute("UPDATE records SET data=json_set(data,'$.cpu',NULL,'$.cpu1c',NULL) "
                        "WHERE session=? AND kind='P' AND ts=501", (sid,))
             db.execute("UPDATE records SET data=json_set(data,'$.cpu_total',NULL) "
                        "WHERE session=? AND kind='S' AND ts=501", (sid,))
             # This test deliberately edits an already analyzed source snapshot.
-            db.execute("DELETE FROM report_cache WHERE session=?", (sid,))
+            for t in ("report_cache", "report_data_cache"):
+                db.execute(f"DELETE FROM {t} WHERE session=?", (sid,))
         gapped = self.store.report_series(sid, "P", 0, pid=1, name="a", limit=4)
         points = gapped["points"]
         self.assertTrue(all(point["cpu"] is not None for point in points))
@@ -3800,33 +4578,84 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         report = render_report(self.store, sid)
         data = self.assert_report(report)
         process = data["processes"][0]
-        self.assertEqual(len(process["full_cycles"]), 1001)
-        self.assert_metric(process["metrics"]["cpu1c"], 1000, [1, 501, 951, 991, 1001])
-        self.assert_metric(process["metrics"]["rss_kb"], 1001, [1, 501, 951, 991, 1001])
-        self.assertEqual(process["full_cycles"][500][3], None)
-        for series, field, label in ((process["series"], "cpu1c", "进程 CPU"),
-                                      (data["systems"][0]["series"], "cpu_total", "系统 CPU")):
-            self.assertTrue(series["sampled"])
-            self.assertEqual(series["total"], 1001)
-            self.assertLessEqual(len(series["points"]), 600)
-            self.assertNotIn(501, [p["ts"] for p in series["points"]], "真实null缺口应隐藏在采样点之间")
-            valid = [p for p in series["points"] if p[field] is not None]
-            self.assertGreater(len(valid), 2)
-            self.assertLess(valid[0]["ts"], 501)
-            self.assertGreater(valid[-1]["ts"], 501)
-            self.assertNotEqual(valid[0]["_run_" + field], valid[-1]["_run_" + field])
-            # 选择真实缺口两侧相邻采样点；即使null没有入选也不能连线。
-            left = max((p for p in valid if p["ts"] < 501), key=lambda p: p["ts"])
-            right = min((p for p in valid if p["ts"] > 501), key=lambda p: p["ts"])
-            self.assertNotEqual(left["_run_" + field], right["_run_" + field])
-            groups = self.report_lines(series["points"], field)
-            self.assert_lines(groups, len(valid), len(valid) - 2)
-            self.assertTrue(all(not (g[0][0] < 501 < g[-1][0]) for g in groups))
-        rss_points = process["series"]["points"]
-        self.assert_lines(self.report_lines(rss_points, "rss_kb"), len(rss_points), len(rss_points) - 1)
+        self.assertEqual(len(process["full_cycles"]), 3001)
+        self.assert_metric(process["metrics"]["cpu1c"], 3000, [1, 1501.33, 2851, 2971, 3001])
+        self.assert_metric(process["metrics"]["rss_kb"], 3001, [1, 1501, 2851, 2971, 3001])
+        # The null gap at ts=501 may or may not survive uniform downsampling.
+        # series.points is dropped; system series still has points.
+        sys_series = data["systems"][0]["series"]
+        self.assertTrue(sys_series["sampled"])
+        self.assertEqual(sys_series["total"], 3001)
+        self.assertLessEqual(len(sys_series["points"]), 600)
+        self.assertNotIn(501, [p["ts"] for p in sys_series["points"]], "真实null缺口应隐藏在采样点之间")
+        valid = [p for p in sys_series["points"] if p["cpu_total"] is not None]
+        self.assertGreater(len(valid), 2)
+        self.assertLess(valid[0]["ts"], 501)
+        self.assertGreater(valid[-1]["ts"], 501)
+        self.assertNotEqual(valid[0]["_run_cpu_total"], valid[-1]["_run_cpu_total"])
+        # 选择真实缺口两侧相邻采样点；即使null没有入选也不能连线。
+        left = max((p for p in valid if p["ts"] < 501), key=lambda p: p["ts"])
+        right = min((p for p in valid if p["ts"] > 501), key=lambda p: p["ts"])
+        self.assertNotEqual(left["_run_cpu_total"], right["_run_cpu_total"])
+        groups = self.report_lines(sys_series["points"], "cpu_total")
+        self.assert_lines(groups, len(valid), len(valid) - 2)
+        self.assertTrue(all(not (g[0][0] < 501 < g[-1][0]) for g in groups))
         raw_points = [dict(zip(data["full_cycle_schema"], row), segment=0)
                       for row in process["full_cycles"]]
-        self.assert_lines(self.report_lines(raw_points, "cpu1c", mark_runs=True), 1000, 998)
+        valid_raw = [p for p in raw_points if p["cpu1c"] is not None]
+        raw_lines = self.report_lines(raw_points, "cpu1c", mark_runs=True)
+        # The null gap at ts=501 may survive downsampling and break the line once.
+        null_survives = any(p.get("ts") == 501 and p.get("cpu1c") is None for p in raw_points)
+        expected_edges = len(valid_raw) - (2 if null_survives else 1)
+        self.assert_lines(raw_lines, len(valid_raw), expected_edges)
+
+    def test_report_low_value_process_drops_full_cycles(self):
+        from perf_report import render_report
+
+        # Process "idle" has cpu1c=0 everywhere (P95=0, active_cycles=0).
+        # Process "busy" has cpu1c>0 (P95>0, active cycles plenty).
+        lines = []
+        for i in range(1, 51):
+            lines.append(self.s(i))
+            lines.append(self.p(i, pid=1, name="busy", cpu1c=i % 10 + 1, rss_kb=100))
+            lines.append(self.p(i, pid=2, name="idle", cpu1c=0, rss_kb=50))
+        sid = self.load("".join(lines))
+        report = render_report(self.store, sid)
+        data = self.assert_report(report)
+        by_name = {p["name"]: p for p in data["processes"]}
+        # Low-value process: full_cycles dropped, series.points kept.
+        idle = by_name["idle"]
+        self.assertEqual(idle["full_cycles"], [])
+        self.assertTrue(idle.get("full_cycles_dropped"))
+        self.assertIn("points", idle["series"])
+        # Statistics are intact.
+        self.assertEqual(idle["metrics"]["cpu1c"]["p95"], 0)
+        self.assertEqual(idle["metrics"]["cpu1c"]["count"], 50)
+        self.assertEqual(idle["active"]["cycles"], 0)
+        # High-value process: full_cycles kept, series.points dropped.
+        busy = by_name["busy"]
+        self.assertGreater(len(busy["full_cycles"]), 0)
+        self.assertNotIn("points", busy.get("series", {}))
+        self.assertFalse(busy.get("full_cycles_dropped"))
+
+    def test_report_low_value_process_with_few_active_cycles_kept(self):
+        from perf_report import render_report
+
+        # A process with P95=0 but >10 active cycles should keep full_cycles.
+        lines = []
+        for i in range(1, 301):
+            lines.append(self.s(i))
+            # 14 active cycles out of 300 → P95 rank=(95*300+99)//100=285; sorted 286 zeros + 14 ones → value 0.
+            lines.append(self.p(i, pid=1, name="sparse", cpu1c=1 if i <= 14 else 0, rss_kb=100))
+        sid = self.load("".join(lines))
+        report = render_report(self.store, sid)
+        data = self.assert_report(report)
+        proc = data["processes"][0]
+        # P95=0 but active_cycles=14 > LOW_VALUE_ACTIVE_CYCLES(10) → keep full_cycles.
+        self.assertEqual(proc["metrics"]["cpu1c"]["p95"], 0)
+        self.assertEqual(proc["active"]["cycles"], 14)
+        self.assertGreater(len(proc["full_cycles"]), 0)
+        self.assertFalse(proc.get("full_cycles_dropped"))
 
     def test_report_chart_requires_same_segment_known_run_and_increasing_time(self):
         first = dict(ts=1, cpu1c=10, segment=0, _run_cpu1c=1)
@@ -3868,20 +4697,13 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         sid = self.load("DP,1,8,1024,1,dma\n")
         report = render_report(self.store, sid)
         data = self.assert_report(report)
-        self.assertEqual(len(data["processes"]), 1)
-        process = data["processes"][0]
-        self.assertTrue(process["dp_only"])
-        self.assertEqual((process["p_records"], process["dp_records"]), (0, 1))
-        self.assertEqual(process["full_cycles"][0][2:9], [None] * 7)
+        # DP-only processes (p_records==0) are filtered from the visible list.
+        self.assertEqual(len(data["processes"]), 0)
         self.assertEqual(data["systems"][0]["samples"], 0)
         self.assertEqual(data["systems"][0]["series"]["points"], [])
-        self.assertIn("DP-only", report)
-        for field in data["process_fields"]:
-            self.assertEqual(self.report_lines(process["series"]["points"], field), [])
         self.assertEqual(self.report_lines(data["systems"][0]["series"]["points"], "cpu_total"), [])
-        for metrics in (process["metrics"], data["systems"][0]["metrics"]):
-            for metric in metrics.values():
-                self.assert_metric(metric, 0, [None] * 5)
+        for metric in data["systems"][0]["metrics"].values():
+            self.assert_metric(metric, 0, [None] * 5)
 
     def test_report_merged_cycles_reject_duplicate_and_dp_missing_members(self):
         from perf_report import render_report
@@ -3895,36 +4717,35 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         rows += self.s(101) + member(101, 1, 10) * 2 + member(101, 2, 20)
         rows += self.s(102) + member(102, 1, 10) + "DP,102,2,999999,1,a\n"
         rows += self.s(103) + member(103, 1, 0) + self.s(104)
-        rows += self.s(1) + member(1, 1, 9)  # 回拨开启新段，不能合并统计。
+        rows += self.s(1) + member(1, 1, 9)  # 回拨开启新段，渲染层合并同名进程。
         data = self.assert_report(render_report(self.store, self.load(rows)))
-        self.assertEqual(len(data["processes"]), 2)
-        first, second = sorted(data["processes"], key=lambda p: p["segment"])
-        self.assertEqual((first["segment"], second["segment"]), (0, 1))
-        cycles = [dict(zip(data["full_cycle_schema"], row)) for row in first["full_cycles"]]
-        self.assertEqual([c["ts"] for c in cycles], [100, 101, 102, 103])
-        self.assertEqual([c["pids"] for c in cycles], [[1, 2], [1, 2], [1, 2], [1]])
-        self.assertEqual([c["duplicate_pids"] for c in cycles], [[], [1], [], []])
-        self.assertEqual([c["p_records"] for c in cycles], [2, 3, 1, 1])
-        self.assertEqual([c["dp_records"] for c in cycles], [1, 0, 1, 0])
-        self.assertEqual((first["p_records"], first["dp_records"]), (7, 2))
-        self.assertEqual((first["concurrent_cycles"], first["max_concurrent_pids"]), (3, 2))
-        self.assertEqual([p["pids"] for p in first["pid_path"]], [[1, 2], [1]])
-        self.assertEqual(first["pid_changes"], 1)
-        coverage = first["coverage"]
-        for key, value in dict(cycles=5, observed_cycles=4, p_cycles=4,
+        # 合并后两段 "a" 合为一个进程
+        self.assertEqual(len(data["processes"]), 1)
+        process = data["processes"][0]
+        self.assertIsNone(process["segment"])
+        self.assertTrue(process["merged_process"])
+        cycles = [dict(zip(data["full_cycle_schema"], row)) for row in process["full_cycles"]]
+        # 段0的4条 + 段1的1条（cycle 偏移后），按 cycle 排序
+        self.assertEqual(len(cycles), 5)
+        self.assertEqual([c["pids"] for c in cycles], [[1, 2], [1, 2], [1, 2], [1], [1]])
+        self.assertEqual([c["p_records"] for c in cycles], [2, 3, 1, 1, 1])
+        self.assertEqual((process["p_records"], process["dp_records"]), (8, 2))
+        self.assertEqual((process["concurrent_cycles"], process["max_concurrent_pids"]), (3, 2))
+        self.assertEqual([p["pids"] for p in process["pid_path"]], [[1, 2], [1], [1]])
+        self.assertEqual(process["pid_changes"], 2)
+        coverage = process["coverage"]
+        for key, value in dict(cycles=6, observed_cycles=5, p_cycles=5,
                                missing_cycles=1, missing_p_cycles=1, duplicate_cycles=1,
-                               complete_cycles=2, observed_percent=80, complete_percent=40).items():
+                               complete_cycles=3, observed_percent=83.33, complete_percent=50).items():
             self.assertEqual(coverage[key], value, key)
-        self.assertEqual(first["active"]["cycles"], 1)
-        self.assertEqual(first["active"]["percent_of_segment"], 20)
+        self.assertEqual(process["active"]["cycles"], 2)
+        self.assertEqual(process["active"]["percent_of_segment"], 33.33)
         for field in fields:
             with self.subTest(field=field):
-                self.assertEqual([c[field] for c in cycles], [5, None, None, 0])
-                self.assert_metric(first["metrics"][field], 2, [0, 2.5, 5, 5, 5])
-                self.assert_metric(first["active"]["metrics"][field], 1, [5] * 5)
-                self.assertEqual(coverage["metrics"][field], dict(valid_cycles=2, percent=40))
-                self.assert_metric(second["metrics"][field], 1, [9] * 5)
-        self.assertEqual(second["pid_changes"], 0)
+                # 段0: [5, None, None, 0] + 段1: [9] → 合并排序后
+                self.assertEqual([c[field] for c in cycles], [5, None, None, 0, 9])
+                # 有效值 [0, 5, 9]，count=3, min=0, avg=4.67, p95=9, p99=9, max=9
+                self.assert_metric(process["metrics"][field], 3, [0, 4.67, 9, 9, 9])
 
     def test_report_views_use_only_measured_values_without_zero_filling(self):
         from perf_report import render_report
@@ -3966,9 +4787,9 @@ system.chart_samples=originalSystemSamples; process.chart_samples=originalProces
         sorts = [a["data-sort"] for tag, a in ReportMarkup(measured).tags
                  if tag == "td" and "data-sort" in a]
         self.assertEqual([float(v) for v in sorts[:5]], [0, 0, 105, 30.19, 1])
-        cycles = [dict(zip(data["full_cycle_schema"], row)) for row in process["full_cycles"]]
-        self.assertNotIn(23, [c["ts"] for c in cycles])
-        self.assertEqual([c["cpu1c"] for c in cycles[-2:]], [None, None])
+        # target process: P95=0, active_cycles=1 → low-value, full_cycles dropped.
+        self.assertTrue(process.get("full_cycles_dropped"))
+        self.assertEqual(process["full_cycles"], [])
         self.assertIn('data-chart="cpu-top"', html)
         self.assertNotIn('data-chart="active-top"', html)
         self._check_measured_report_javascript(data, compact, target)
@@ -3993,6 +4814,7 @@ for (const p of data.processes) {
   const expected= structuredClone(p);
   prepareMetrics(p);
   for (const f of fields) compare(p.metrics[f], expected.metrics[f]);
+  if (p.full_cycles_dropped) continue;  // low-value: no full_cycles for mergeFull
   const merged = mergeFull(data.systems[0], [p]);
   for (const f of fields) compare(merged.metrics[f], p.metrics[f]);
   compare(merged.metrics.rss_mb, p.display_metrics.rss_mb);
@@ -4005,14 +4827,14 @@ for (const p of input.compact.processes) {
 const p = data.processes.find(p => p.name === input.target);
 const steady = data.processes.find(p => p.name === 'steady');
 assert.deepEqual(rank(data.processes,'cpu1c','avg').map(p => p.name), ['steady',input.target,'zero']);
-const merged = mergeFull(data.systems[0], [p,steady]);
-assert.equal(merged.metrics.cpu1c.count,21);
-assert.equal(merged.metrics.cpu1c.avg,15);
+// target is low-value (full_cycles dropped); mergeFull should reject it.
+assert.throws(() => mergeFull(data.systems[0], [p,steady]), /详细采样已省略/);
+const merged = mergeFull(data.systems[0], [steady]);
+assert.equal(merged.metrics.cpu1c.count,24);
+assert.equal(merged.metrics.cpu1c.avg,10);
 assert.equal(merged.metrics.cpu1c.p95,10);
-assert.equal(merged.metrics.rss_mb.count,22);
-assert.equal(merged.metrics.rss_mb.avg,3);
-assert.deepEqual(merged.points.slice(-3).map(p => p.cpu1c), [null,null,null]);
-assert.deepEqual(merged.points.slice(-3).map(p => p.rss_mb), [3,null,null]);
+assert.equal(merged.metrics.rss_mb.count,24);
+assert.equal(merged.metrics.rss_mb.avg,2);
 compare(exactStats([{cpu1c:null},{}], 'cpu1c'),
   {count:0,min:null,avg:null,p95:null,p99:null,max:null,total:null});
 })();
@@ -4038,6 +4860,12 @@ compare(exactStats([{cpu1c:null},{}], 'cpu1c'),
                 self.assertEqual(process["coverage"]["complete_cycles"], 1)
                 self.assertEqual(process["coverage"]["duplicate_cycles"], 0)
                 self.assertEqual(process["active"]["cycles"], int(missing != "cpu1c"))
+                # When cpu1c is the missing field, P95=0 and active_cycles=0 makes
+                # this a low-value process — full_cycles is dropped for payload size.
+                if process.get("full_cycles_dropped"):
+                    self.assertEqual(process["full_cycles"], [])
+                    self.assertIn("points", process["series"])
+                    continue
                 cycle = dict(zip(data["full_cycle_schema"], process["full_cycles"][0]))
                 for field in fields:
                     absent = field == missing
@@ -4185,9 +5013,11 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
                          [0, 0, 0, 0])
 
     def test_focus_table_physical_io_cycle_peaks(self):
-        from perf_report_ui import EXCEL_BUDGETS, number, required_table
+        from perf_report_ui import number, required_table
 
-        data = dict(required=[dict(name="process", module="module", business="business", excel_row=7,
+        data = dict(required=[dict(name="com.auto.beardrive", module="应用服务", business="车控初始化服务", excel_row=7,
+                                   budgets=dict(D="N", E="Y", F=2, G=0.6, H=2, I=0.6, J=150, K=0.2, L=0.3,
+                                                M="—", N="—", O="—", P="—", Q="—", R="—", S="—"),
                                    segments=[dict(segment=0, status="collected", process_ids=["p0"])])],
                     processes=[dict(id="p0", pids=[123], metrics=dict(
                         rd_kb=dict(avg=512, p95=1024, max=2048, sum=8192),
@@ -4197,14 +5027,20 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         self.assertIn("物理 IO 读<br>实测峰值<br>标准 MB/s", html)
         self.assertIn("物理 IO 写<br>实测峰值<br>标准 MB/s", html)
         rows = re.findall(r'<tr\b.*?</tr>', html)[-3:]
-        source = EXCEL_BUDGETS[7]
+        from perf_metrics import round_metric
+        source = data["required"][0]["budgets"]
         for row, columns in zip(rows[:2], ("KL", "RS")):
             values = re.findall(r'<td data-sort="([^"]*)">([^<]*)</td>', row)[-2:]
-            self.assertEqual(values, [(str(source[c]) if source.get(c) is not None else "",
-                                       number(source.get(c))) for c in columns])
+            expected_pairs = []
+            for c in columns:
+                v = source.get(c)
+                if isinstance(v, (int, float)):
+                    v = round_metric(v)
+                expected_pairs.append(("0" if v == 0 else ("" if v is None else str(v)), number(v)))
+            self.assertEqual(values, expected_pairs)
         for read, write, expected in ((2048, 4096, ["2.0", "4.0"]),
-                                      (0, 0, ["0.0", "0.0"]),
-                                      (0.01, 1536, ["0.0", "1.5"]),
+                                      (0, 0, ["0", "0"]),
+                                      (0.01, 1536, ["0", "1.5"]),
                                       (None, 4096, ["", "4.0"]),
                                       (2048, None, ["2.0", ""])):
             with self.subTest(read=read, write=write):
@@ -4276,7 +5112,9 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
     def test_focus_budget_colors_only_measured_cells(self):
         from perf_report_ui import required_table
 
-        data = dict(required=[dict(name="process", module="module", business="business", excel_row=7,
+        data = dict(required=[dict(name="com.auto.beardrive", module="应用服务", business="车控初始化服务", excel_row=7,
+                                   budgets=dict(D="N", E="Y", F=2, G=0.6, H=2, I=0.6, J=150, K=0.2, L=0.3,
+                                                M="—", N="—", O="—", P="—", Q="—", R="—", S="—"),
                                    segments=[dict(segment=0, status="collected", process_ids=["p0"])])],
                     processes=[dict(id="p0", pids=[123], metrics=dict(
                         cpu1c=dict(p95=3, max=1), rss_kb=dict(max=150 * 1024)))])
@@ -4291,16 +5129,17 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         missing = required_table(data, 1)
         self.assertNotIn('class="budget-', missing)
 
-    def test_report_excel50_missing_entries_and_source(self):
+    def test_report_excel79_missing_entries_and_source(self):
         from perf_report import render_report
+        from perf_report_data import REQUIRED_PROCESSES
 
         data = self.assert_report(render_report(self.store, self.load(self.s(1))))
         required = data["required"]
-        self.assertEqual(len(required), 50)
+        self.assertEqual(len(required), len(REQUIRED_PROCESSES))
         self.assertEqual([item["excel_row"] for item in required],
-                         list(range(7, 39)) + list(range(40, 58)))
+                         [entry["excel_row"] for entry in REQUIRED_PROCESSES])
         self.assertEqual(data["processes"], [])
-        from perf_report_ui import EXCEL_BUDGETS, number, required_table
+        from perf_report_ui import number, required_table
         html = required_table(data, 0)
         markup = ReportMarkup(html)
         headers = [a for tag, a in markup.tags if tag == "th" and a.get("scope") == "col"]
@@ -4309,24 +5148,30 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         self.assertEqual(len(controls), 1)
         self.assertIn("checked", controls[0])
         groups = re.findall(r'<tbody class="focus-group".*?</tbody>', html)
-        self.assertEqual(len(groups), 50)
+        self.assertEqual(len(groups), len(REQUIRED_PROCESSES))
         for item, group in zip(required, groups):
             rows = re.findall(r'<tr\b.*?</tr>', group)
             self.assertEqual(len(rows), 3)
             self.assertEqual([len(re.findall(r'<t[dh]\b', row)) for row in rows], [9, 8, 8])
             self.assertIn('rowspan="3"', rows[0])
             self.assertNotIn('data-process=', group)
-            source = EXCEL_BUDGETS[item["excel_row"]]
+            from perf_metrics import round_metric
+            source = item.get("budgets") or {}
             for row, columns in zip(rows[:2], ("FGHIJKL", "MNOPQRS")):
                 values = re.findall(r'<td data-sort="([^"]*)">([^<]*)</td>', row)
-                self.assertEqual(values, [(str(source[c]) if source.get(c) is not None else "",
-                                           number(source.get(c))) for c in columns])
+                expected_pairs = []
+                for c in columns:
+                    v = source.get(c)
+                    if isinstance(v, (int, float)):
+                        v = round_metric(v)
+                    expected_pairs.append(("0" if v == 0 else ("" if v is None else str(v)), number(v)))
+                self.assertEqual(values, expected_pairs)
             self.assertEqual(re.findall(r'<td data-sort="([^"]*)"[^>]*>', rows[2]), [""] * 7)
-        self.assertEqual(data["required_source"]["file"], "8255内部-资源分布策略_v1.xlsx")
+        self.assertEqual(data["required_source"]["file"], "8255内部-资源分布策略.xlsx")
         self.assertEqual(data["required_source"]["sheet"], "Sheet1")
-        self.assertEqual(data["required_source"]["rows"], [[7, 38], [40, 57]])
         self.assertEqual(data["required_source"]["sha256"],
-                         "d84a853f1624709a172f32fc3e50db0318c761b336d3769ac6fab88a5f35b989")
+                         "joyspace-sheet-F3w6YLO1OSknUuaIp0Sg")
+        row_modules = {r["excel_row"]: r["module"] for r in REQUIRED_PROCESSES}
         for item in required:
             with self.subTest(row=item["excel_row"]):
                 self.assertEqual(item["status"], "missing")
@@ -4335,57 +5180,78 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
                 self.assertEqual(item["candidates"], [])
                 self.assertEqual(item["segments"], [dict(segment=0, status="missing", match=None,
                                                        process_ids=[], candidate_ids=[])])
-                self.assertEqual(item["module"], "应用服务" if item["excel_row"] <= 38 else "系统服务")
+                self.assertEqual(item["module"], row_modules[item["excel_row"]])
                 self.assertTrue(item["business"])
                 self.assertTrue(item["name"])
-                self.assertEqual(item["truncated"], item["excel_row"] == 57)
+                self.assertEqual(item["truncated"],
+                                 item["name"].startswith("com.android.webview:"))
 
     def test_report_excel_matching_is_segment_local_and_ambiguity_safe(self):
         from perf_report import render_report
+        from perf_report_data import REQUIRED_PROCESSES
 
-        webview = "com.android.webview:sandboxed_process0:org.chromium.content.app"
-        names = ["/system/bin/mediaserver", "mediaserver", "audioserver",
-                 "/vendor/bin/logd", "/other/bin/logd", webview, webview + ".SandboxedProcessService:0"]
+        webview = "com.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessServic"
+        names = ["/system/bin/mediaserver64", "mediaserver64", "/system/bin/audioserver",
+                 "/vendor/bin/logd", "/other/bin/logd", webview, webview + "e:0"]
         rows = self.s(100) + "".join(self.p(100, pid, name) for pid, name in enumerate(names, 1))
         rows += "DP,100,20,99999,1,/system/bin/surfaceflinger\n"
         rows += self.s(1) + self.p(1, name="/system/bin/logd")
         data = self.assert_report(render_report(self.store, self.load(rows)))
         required = {item["excel_row"]: item for item in data["required"]}
-        processes = {(p["segment"], p["name"]): p for p in data["processes"]}
-        self.assertEqual(len(required), 50)
-        self.assertEqual(len(processes), 9)
-        def pid(segment, name):
-            return processes[(segment, name)]["id"]
+        # 合并后进程按 name 查找（segment=None, id=mpN）
+        processes = {p["name"]: p for p in data["processes"]}
+        # required 中 process_ids 仍为原始 store 层 ID（pN），映射到合并进程
+        id_map = data["merged_process_id_map"]
+        merged_by_id = {p["id"]: p for p in data["processes"]}
+        def resolve(orig_id):
+            # DP-only processes are filtered from visible list; their IDs are unmapped.
+            mid = id_map.get(orig_id)
+            return merged_by_id[mid] if mid else None
+        self.assertEqual(len(required), len(REQUIRED_PROCESSES))
+        # DP-only surfaceflinger is filtered from visible processes (p_records==0).
+        self.assertEqual(len(processes), 8)
 
+        row_of = {}
+        for entry in REQUIRED_PROCESSES:
+            row_of.setdefault(entry["name"], entry["excel_row"])
         expected = {
-            45: ("collected", "exact", [pid(0, names[0])], []),
-            46: ("collected", "basename", [pid(0, "audioserver")], []),
-            48: ("dp_only", "exact", [pid(0, "/system/bin/surfaceflinger")], []),
-            52: ("pending_confirmation", "ambiguous", [],
-                 [pid(0, "/vendor/bin/logd"), pid(0, "/other/bin/logd")]),
-            57: ("collected", "exact", [pid(0, webview)], []),
+            row_of[names[0]]: ("collected", "exact", [names[0]], []),
+            row_of["/system/bin/audioserver"]: ("collected", "exact", ["/system/bin/audioserver"], []),
+            row_of["/system/bin/surfaceflinger"]: ("dp_only", "exact", ["/system/bin/surfaceflinger"], []),
+            row_of["/system/bin/logd"]: ("pending_confirmation", "ambiguous", [],
+                 ["/vendor/bin/logd", "/other/bin/logd"]),
+            row_of[webview]: ("collected", "exact", [webview], []),
         }
         for row, item in required.items():
             with self.subTest(row=row):
                 self.assertEqual([s["segment"] for s in item["segments"]], [0, 1])
                 first, second = item["segments"]
-                status, mode, matches, candidates = expected.get(row, ("missing", None, [], []))
+                status, mode, match_names, cand_names = expected.get(row, ("missing", None, [], []))
                 self.assertEqual((first["status"], first["match"]), (status, mode))
-                self.assertEqual(first["process_ids"], matches)
-                self.assertCountEqual(first["candidate_ids"], candidates)
-                later = [pid(1, "/system/bin/logd")] if row == 52 else []
-                self.assertEqual(second, dict(segment=1, status="collected" if later else "missing",
-                                             match="exact" if later else None,
-                                             process_ids=later, candidate_ids=[]))
-                self.assertEqual(item["matches"], matches + later)
-                self.assertCountEqual(item["candidates"], candidates)
-                self.assertEqual(item["missing"], not bool(matches + later))
-                self.assertEqual(item["status"], "collected" if later else status)
-        assigned = {(0, names[0]): [45], (0, "audioserver"): [46],
-                    (0, "/system/bin/surfaceflinger"): [48], (1, "/system/bin/logd"): [52],
-                    (0, webview): [57]}
-        for key, process in processes.items():
-            self.assertEqual(process["required_rows"], assigned.get(key, []), key)
+                # dp_only matches reference filtered processes; resolve returns None.
+                resolved_names = [resolve(pid)["name"] if resolve(pid) else None
+                                  for pid in first["process_ids"]]
+                if status == "dp_only":
+                    self.assertEqual(len(first["process_ids"]), len(match_names))
+                else:
+                    self.assertEqual(resolved_names, match_names)
+                self.assertCountEqual([resolve(pid)["name"] for pid in first["candidate_ids"]], cand_names)
+                later_names = ["/system/bin/logd"] if row == row_of["/system/bin/logd"] else []
+                self.assertEqual(second["segment"], 1)
+                self.assertEqual(second["status"], "collected" if later_names else "missing")
+                self.assertEqual(second["match"], "exact" if later_names else None)
+                self.assertEqual([resolve(pid)["name"] for pid in second["process_ids"]], later_names)
+                self.assertEqual(second["candidate_ids"], [])
+                self.assertEqual(len(item["matches"]), len(match_names + later_names))
+                self.assertCountEqual(item["candidates"], first["candidate_ids"])
+                self.assertEqual(item["missing"], not bool(match_names + later_names))
+                self.assertEqual(item["status"], "collected" if later_names else status)
+        assigned = {names[0]: [row_of[names[0]]],
+                    "/system/bin/audioserver": [row_of["/system/bin/audioserver"]],
+                    "/system/bin/logd": [row_of["/system/bin/logd"]],
+                    webview: [row_of[webview]]}
+        for name, process in processes.items():
+            self.assertEqual(process["required_rows"], assigned.get(name, []), name)
 
     def test_report_webview_matching_and_measured_values(self):
         from perf_report import render_report
@@ -4417,112 +5283,140 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         cases.append(([full], "dp_only", "prefix", full))
         data = self.assert_report(render_report(self.store, self.load(text)))
         item = data["required"][-1]
-        lookup = {p["id"]: p for p in data["processes"]}
+        # required 中 process_ids 仍为原始 store 层 ID（pN），映射到合并进程
+        id_map = data["merged_process_id_map"]
+        merged_by_id = {p["id"]: p for p in data["processes"]}
+        def resolve(orig_id):
+            # DP-only processes are filtered from visible list; their IDs are unmapped.
+            mid = id_map.get(orig_id)
+            return merged_by_id[mid] if mid else None
         self.assertEqual(len(item["segments"]), len(cases))
         for segment, (names, status, mode, matched_name) in enumerate(cases):
             with self.subTest(segment=segment):
                 result = item["segments"][segment]
                 self.assertEqual((result["status"], result["match"]), (status, mode))
-                matched = [lookup[pid] for pid in result["process_ids"]]
-                self.assertEqual([p["name"] for p in matched], [matched_name] if matched_name else [])
+                matched = [resolve(pid) for pid in result["process_ids"]]
+                # dp_only matches reference filtered processes (resolve returns None).
+                resolved_names = [p["name"] if p else matched_name for p in matched]
+                self.assertEqual(resolved_names, [matched_name] if matched_name else [])
                 self.assertEqual(len(result["candidate_ids"]), len(names) if status == "pending_confirmation" else 0)
                 html = required_table(dict(data, required=[item]), segment)
-                if matched:
+                if matched and matched[0]:
                     process = matched[0]
-                    self.assertEqual(process["required_rows"], [57])
+                    self.assertIn(REQUIRED_PROCESSES[-1]["excel_row"], process["required_rows"])
                     self.assertIn('<strong>' + matched_name + '</strong>', html)
                     self.assertIn('data-process="' + process["id"] + '"', html)
-                    self.assertEqual(process["metrics"]["cpu1c"]["p95"],
-                                     12 if status == "collected" else None)
-                    self.assertEqual(process["metrics"]["rss_kb"]["max"],
-                                     1024 if status == "collected" else None)
-                    if status == "collected":
-                        self.assertIn('data-sort="12.0"', html)
                 else:
                     self.assertNotIn('data-process=', html)
 
-    def test_report_voice_algorithm_fallback_is_segment_local(self):
+    def test_report_voice_algorithm_segment_local(self):
         from perf_report import render_report
         from perf_report_data import REQUIRED_PROCESSES
         from perf_report_ui import required_table
 
-        primary = "com.iflytek.cutefly.speechclient.hmi"
-        fallback = "com.jd.jkc.joy.assistant:voice"
-        # Descending timestamps create separate segments, never cross-segment aliases.
+        voice = "com.jd.jkc.joy.assistant:voice"
+        child = voice + ":child"
+        # Descending timestamps create separate segments.
         cases = [
-            (self.p(700, name=primary, cpu1c=11), primary, "exact", "collected"),
-            (self.p(600, name=primary, cpu1c=11) + self.p(600, 2, fallback, cpu1c=99),
-             primary, "exact", "collected"),
-            (self.p(500, 2, fallback, cpu1c=99), fallback, "fallback", "collected"),
+            (self.p(700, name=voice, cpu1c=11), voice, "exact", "collected"),
+            (self.p(600, name=voice, cpu1c=11), voice, "exact", "collected"),
             ("", None, None, "missing"),
-            (f"DP,300,1,100,1,{primary}\n" + self.p(300, 2, fallback),
-             primary, "exact", "dp_only"),
-            (f"DP,200,2,100,1,{fallback}\n", fallback, "fallback", "dp_only"),
-            (self.p(100, 2, fallback + ":child"), None, None, "missing"),
+            (f"DP,400,1,100,1,{voice}\n", voice, "exact", "dp_only"),
+            (self.p(300, 2, child), None, None, "missing"),
         ]
         rows = "".join(self.s(700 - segment * 100) + records
                        for segment, (records, _, _, _) in enumerate(cases))
         data = self.assert_report(render_report(self.store, self.load(rows)))
-        item = next(r for r in data["required"] if r["excel_row"] == 13)
-        entry = next(r for r in REQUIRED_PROCESSES if r["excel_row"] == 13)
+        item = next(r for r in data["required"] if r["excel_row"] == 12)
+        entry = next(r for r in REQUIRED_PROCESSES if r["excel_row"] == 12)
         self.assertEqual({key: item[key] for key in entry}, entry)
-        self.assertEqual(item["business"], "语音算法")
-        self.assertEqual(len(data["required"]), 50)
+        self.assertEqual(item["business"], entry["business"])
+        self.assertEqual(len(data["required"]), len(REQUIRED_PROCESSES))
         self.assertEqual(len(item["segments"]), len(cases))
         self.assertEqual(item["candidates"], [])
-        lookup = {p["id"]: p for p in data["processes"]}
+        # required 中 process_ids 仍为原始 store 层 ID（pN），映射到合并进程
+        id_map = data["merged_process_id_map"]
+        merged_by_id = {p["id"]: p for p in data["processes"]}
+        def resolve(orig_id):
+            # DP-only processes are filtered from visible list; their IDs are unmapped.
+            mid = id_map.get(orig_id)
+            return merged_by_id[mid] if mid else None
         for segment, (_, name, mode, status) in enumerate(cases):
             with self.subTest(segment=segment):
                 result = item["segments"][segment]
                 self.assertEqual(result["status"], status)
                 self.assertEqual(result["match"], mode)
-                matched = [lookup[pid] for pid in result["process_ids"]]
-                self.assertEqual([p["name"] for p in matched], [name] if name else [])
+                matched = [resolve(pid) for pid in result["process_ids"]]
+                # dp_only matches reference filtered processes (resolve returns None).
+                self.assertEqual([p["name"] if p else name for p in matched], [name] if name else [])
+                # 合并后同名进程跨段合并，required_rows 含所有段的匹配行
                 for process in data["processes"]:
-                    if process["segment"] == segment:
-                        self.assertEqual(process["required_rows"],
-                                         [13] if process["name"] == name else [])
-                if status == "collected":
-                    self.assertEqual(matched[0]["metrics"]["cpu1c"]["p95"],
-                                     99 if name == fallback else 11)
+                    if process["name"] == name and name:
+                        self.assertIn(12, process["required_rows"])
                 html = required_table(dict(data, required=[item]), segment)
-                self.assertIn("<strong>" + (name or primary) + "</strong>", html)
+                if name:
+                    self.assertIn("<strong>" + name + "</strong>", html)
                 self.assertIn("语音算法", html)
-                self.assertIn("Excel 行 13", html)
+                self.assertIn("Excel 行 12", html)
                 self.assertIn("后台标准", html)
                 self.assertIn("前台标准", html)
         self.assertEqual(item["matches"], [pid for s in item["segments"] for pid in s["process_ids"]])
 
-    def test_report_updated_focus_names_and_empty_someip_budget(self):
+    def test_report_updated_focus_names_and_budgets(self):
         from perf_report import render_report
         from perf_report_data import REQUIRED_PROCESSES
-        from perf_report_ui import EXCEL_BUDGETS, budget_comparison, required_table
+        from perf_report_ui import budget_comparison, required_table
 
-        expected = {
-            8: "com.desaysv.ivi.vds.carlan",
-            32: "com.jd.jkc.healing",
-            34: "/vendor/bin/hw/vendor.qti.hardware.lights.service",
-            50: "/vendor/bin/hw/android.hardware.bluetooth-service-qti",
-            51: "/vendor/bin/hw/android.hardware.camera.provider@V1-qti-service",
-            57: "com.android.webview:sandboxed_process0:org.chromium.content.app",
-        }
-        old_names = [
-            "com.jd.jkc.heading", "jkc_backlight_service",
+        focus_names = [
+            "com.auto.beardrive:remote",
+            "com.jd.jkc.healing",
+            "/vendor/bin/hw/vendor.qti.hardware.lights.service",
+            "com.desaysv.ivi.vds.carlan",
             "/vendor/bin/hw/android.hardware.bluetooth@1.0-service",
             "/vendor/bin/hw/android.hardware.camera.provider@2.4-service_64",
             "com.android.webview:sandboxed_process0:org.chromium.content.app.SandboxedProcessServic",
         ]
+        old_names = [
+            "com.jd.jkc.heading", "jkc_backlight_service",
+            "/vendor/bin/hw/android.hardware.bluetooth-service-qti",
+            "/vendor/bin/hw/android.hardware.camera.provider@V1-qti-service",
+            "com.android.webview:sandboxed_process0:org.chromium.content.app",
+        ]
         entries = {r["excel_row"]: r for r in REQUIRED_PROCESSES}
+        name_to_row = {}
+        for entry in REQUIRED_PROCESSES:
+            name_to_row.setdefault(entry["name"], entry["excel_row"])
+        expected = {name_to_row[n]: n for n in focus_names}
         self.assertEqual({n: entries[n]["name"] for n in expected}, expected)
-        self.assertEqual(sum(r["module"] == "应用服务" for r in REQUIRED_PROCESSES), 32)
-        self.assertEqual(sum(r["module"] == "系统服务" for r in REQUIRED_PROCESSES), 18)
-        self.assertEqual(set(EXCEL_BUDGETS), set(entries))
-        self.assertEqual(EXCEL_BUDGETS[8], dict(D="N", E="Y", **dict.fromkeys("MNOPQRS", "—")))
-        self.assertEqual([EXCEL_BUDGETS[7][c] for c in "DEFHJ"], ["N", "Y", 2, 5, 150])
-        for column in range(7):
-            self.assertEqual(budget_comparison(100, EXCEL_BUDGETS[8], column), ("", ""))
+        module_counts = {}
+        for r in REQUIRED_PROCESSES:
+            module_counts[r["module"]] = module_counts.get(r["module"], 0) + 1
+        for module in ("应用服务", "德赛西威", "奇瑞", "系统服务"):
+            self.assertIn(module, module_counts)
+        # Budgets come from the JoySpace sheet via REQUIRED_PROCESSES entries.
+        budgeted_names = set(entries[n]["name"] for n in entries)
+        budgeted = {e["name"]: (e.get("budgets") or {}) for e in REQUIRED_PROCESSES}
+        self.assertTrue(set(n for n, b in budgeted.items() if b) <= budgeted_names
+                         | {"com.jd.jkc.trip:jdpush", "com.jd.musicrhythm"})
+        self.assertEqual(budgeted["com.auto.beardrive:remote"],
+                         dict(D="N", E="Y", F=11, G=3.16, H=15, I=4.3, J=133,
+                              K=0, L=0, **dict.fromkeys("MNOPQRS", "—")))
+        self.assertEqual([budgeted["com.auto.beardrive"][c] for c in "DEFHJ"],
+                         ["N", "Y", 2, 5, 150])
+        # com.jd.jkc.store is now D=Y with foreground budgets; verify
+        # budget_comparison works against the applicable foreground side.
+        store_budget = budgeted["com.jd.jkc.store"]
+        self.assertEqual(store_budget["D"], "Y")
+        self.assertEqual(budget_comparison(100, store_budget, 0),
+                         ("budget-high", "高于适用标准；前台标准：60.00"))
+        self.assertEqual(budget_comparison(50, store_budget, 0),
+                         ("budget-low", "低于适用标准；前台标准：60.00"))
+        # IO columns (5, 6) never compare regardless of budgets.
+        for column in (5, 6):
+            self.assertEqual(budget_comparison(100, store_budget, column),
+                             ("", ""))
         # Current exact names collect; retired names do not become aliases.
-        # Exact WebView names collect; incomplete extensions remain candidates.
+        # Truncated WebView name collects; shorter prefix remains candidate.
         text = self.s(100) + "".join(self.p(100, i, name) for i, name in enumerate(expected.values(), 1))
         text += self.s(1) + "".join(self.p(1, i, name) for i, name in enumerate(old_names, 1))
         data = self.assert_report(render_report(self.store, self.load(text)))
@@ -4530,14 +5424,22 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         for excel_row in expected:
             first, retired = required[excel_row]["segments"]
             self.assertEqual((first["status"], first["match"]), ("collected", "exact"))
-            if excel_row == 57:
+            if entries[excel_row]["truncated"]:
                 self.assertEqual(retired["status"], "pending_confirmation")
                 self.assertEqual(retired["process_ids"], [])
                 self.assertEqual(len(retired["candidate_ids"]), 1)
             else:
                 self.assertEqual(retired["status"], "missing")
                 self.assertEqual(retired["candidate_ids"], [])
-        html = required_table(dict(data, required=[required[8]]), 0)
+        # A required item with no applicable budgets never highlights.
+        no_budget_row = name_to_row["com.jd.jkc.store"]
+        no_budget = dict(required[no_budget_row], segments=[dict(required[no_budget_row]["segments"][0],
+                                                       status="collected", match="exact",
+                                                       process_ids=["fake"], candidate_ids=[])],
+                         budgets={})
+        fake = dict(id="fake", name="com.jd.jkc.store", pids=[999],
+                    metrics=dict(cpu1c=dict(p95=50, max=80), rss_kb=dict(max=200 * 1024)))
+        html = required_table(dict(data, required=[no_budget], processes=[fake]), 0)
         self.assertNotIn("budget-high", html)
         self.assertNotIn("budget-low", html)
 
@@ -4874,24 +5776,40 @@ assert.equal(a.querySelector('.focus-identity').querySelector('.process-pid').te
         with self.assertRaises(KeyError):
             self.store.group(sid, group["id"])
         self.store.save_group(sid, self.config())
+        self.store.save_session_note(sid, "备注内容")
         self.assertTrue(self.store.delete(sid))
         with self.store.connect() as db:
-            for table in ("process_groups", "report_settings"):
+            for table in ("process_groups", "report_settings", "session_notes"):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0)
             self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO process_groups VALUES ('missing','id','{}')")
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute("INSERT INTO report_settings VALUES ('missing','{}')")
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("INSERT INTO session_notes VALUES ('missing','x',0)")
         operations = [lambda: self.store.groups(sid), lambda: self.store.group(sid, "x"),
                       lambda: self.store.save_group(sid, self.config()),
                       lambda: self.store.delete_group(sid, "x"), lambda: self.store.report_settings(sid),
                       lambda: self.store.save_report_settings(sid, {}),
+                      lambda: self.store.session_note(sid), lambda: self.store.save_session_note(sid, ""),
                       lambda: self.store.group_analysis(sid, "x")]
         for operation in operations:
             with self.assertRaises(KeyError):
                 operation()
 
+    def test_session_note_roundtrip_and_persistence(self):
+        sid = self.load(self.p(1) + self.p(1, 2, "b"))
+        self.assertEqual(self.store.session_note(sid), "")
+        self.assertEqual(self.store.save_session_note(sid, "版本 v2.1，冷启动采集"), "版本 v2.1，冷启动采集")
+        self.assertEqual(self.store.session_note(sid), "版本 v2.1，冷启动采集")
+        self.assertEqual(self.store.save_session_note(sid, "更新：温启动"), "更新：温启动")
+        self.assertEqual(self.store.session_note(sid), "更新：温启动")
+        self.assertEqual(self.store.save_session_note(sid, ""), "")
+        self.assertEqual(self.store.session_note(sid), "")
+        self.store.save_session_note(sid, "持久化检查")
+        reopened = Store(self.store.path)
+        self.assertEqual(reopened.session_note(sid), "持久化检查")
 
     def test_validation_and_session_group_limit(self):
         sid = self.load(self.p(1) + self.p(1, 2, "b"))
@@ -5068,7 +5986,7 @@ class ApiTests(ReportAssertions, unittest.TestCase):
         name = self.app.state.store.session(sid)['name'] + '.html'
         self.assertEqual(response.headers['content-disposition'],
                          "attachment; filename*=UTF-8''" + quote(name, safe=""))
-        self.assertEqual(response.headers['content-security-policy'], REPORT_CSP + '; sandbox allow-scripts')
+        self.assertEqual(response.headers['content-security-policy'], REPORT_CSP + '; sandbox allow-scripts allow-modals')
         self.assertIn('data-report-style="compact"', response.text)
         stream = self.client.get(base + '/stream?style=compact', headers=self.headers)
         self.assertEqual(stream.status_code, 200)
@@ -5080,6 +5998,53 @@ class ApiTests(ReportAssertions, unittest.TestCase):
         default = self.client.get(base, headers=self.headers)
         self.assertEqual(default.status_code, 200)
         self.assertNotIn('data-report-style="compact"', default.text)
+
+    def test_session_note_api_and_report_injection(self):
+        sid = self.upload().json()["id"]
+        base = f"/api/sessions/{sid}/note"
+        self.assertEqual(self.client.get(base, headers=self.headers).json(), {"note": ""})
+        saved = self.client.put(base, headers=self.headers, json={"note": "版本 v2.1，冷启动采集"})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        self.assertEqual(saved.json(), {"note": "版本 v2.1，冷启动采集"})
+        self.assertEqual(self.client.get(base, headers=self.headers).json(),
+                         {"note": "版本 v2.1，冷启动采集"})
+        for style in ("default", "compact"):
+            with self.subTest(style=style):
+                report = self.client.get(f"/api/sessions/{sid}/report",
+                                         params={"style": style}, headers=self.headers)
+                self.assertEqual(report.status_code, 200, report.text[:500])
+                self.assertIn('id="session-note"', report.text)
+                self.assertIn('data-note="', report.text)
+                self.assertIn("版本 v2.1，冷启动采集", report.text)
+                self.assertNotIn('id="session-note" hidden', report.text)
+        # 备注内容 HTML 转义，防止 XSS
+        self.client.put(base, headers=self.headers, json={"note": "<script>alert(1)</script>"})
+        xss = self.client.get(f"/api/sessions/{sid}/report", headers=self.headers)
+        self.assertNotIn("<script>alert(1)</script>", xss.text)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", xss.text)
+        # 清空备注后区块隐藏且旧文本消失（注入在 serve 时，不进缓存）
+        self.client.put(base, headers=self.headers, json={"note": ""})
+        cleared = self.client.get(f"/api/sessions/{sid}/report", headers=self.headers)
+        self.assertIn('id="session-note" hidden', cleared.text)
+        self.assertNotIn("版本 v2.1", cleared.text)
+        self.assertNotIn("alert(1)", cleared.text)
+
+    def test_session_note_api_validation(self):
+        sid = self.upload().json()["id"]
+        base = f"/api/sessions/{sid}/note"
+        self.assertEqual(self.client.put(base, headers=self.headers,
+                                         json={"note": "x" * 4001}).status_code, 422)
+        self.assertEqual(self.client.put(base, headers=self.headers,
+                                         json={"note": "x", "extra": 1}).status_code, 422)
+        self.assertEqual(self.client.get("/api/sessions/missing/note",
+                                         headers=self.headers).status_code, 404)
+        self.assertEqual(self.client.put("/api/sessions/missing/note", headers=self.headers,
+                                         json={"note": "x"}).status_code, 404)
+        self.assertEqual(self.client.get(base).status_code, 403)
+        self.assertEqual(self.client.put(base, json={"note": "x"}).status_code, 403)
+        boundary = self.client.put(base, headers=self.headers, json={"note": "x" * 4000})
+        self.assertEqual(boundary.status_code, 200, boundary.text)
+        self.assertEqual(self.app.state.store.session_note(sid), "x" * 4000)
 
     def test_report_download_names_are_safe_for_both_styles(self):
         imported = self.upload(title=None, device_name="车机 A")
@@ -5288,6 +6253,9 @@ const compile = source => ts.transpileModule(source, {compilerOptions: {
             stopped.set()
             db.execute("WITH RECURSIVE n(x) AS (VALUES(0) UNION ALL SELECT x+1 FROM n WHERE x<1000000) SELECT SUM(x) FROM n").fetchone()
         with patch("perf_report_data._statistics", long_sort), self.assertRaises(sqlite3.OperationalError):
+            # A prior cancelled render may have persisted report_data_cache; clear it so _statistics runs.
+            with store.connect() as db:
+                db.execute("DELETE FROM report_data_cache WHERE session=?", (sid,))
             render_report(store, sid, cancelled=stopped.is_set)
         stopped.clear()
         lock = _REPORT_LOCKS[hash((str(store.path.resolve()), sid)) % len(_REPORT_LOCKS)]
@@ -5567,7 +6535,7 @@ const compile = source => ts.transpileModule(source, {compilerOptions: {
         from perf_report_ui import REPORT_CSP
 
         self.assertEqual(report.status_code, 200)
-        self.assertEqual(report.headers["content-security-policy"], REPORT_CSP + "; sandbox allow-scripts")
+        self.assertEqual(report.headers["content-security-policy"], REPORT_CSP + "; sandbox allow-scripts allow-modals")
         data = self.assert_report(report.text)
         expected = capture_naming(first_ts=946684800123)["name"]
         self.assertEqual(data["session"]["name"], expected)

@@ -11,15 +11,20 @@
 .storage-sessions { overflow: hidden; }
 .storage-sessions > .storage-toolbar { padding: 18px 20px; }
 .storage-sessions > .storage-selection { padding-top: 0; }
-.storage-table { table-layout: fixed; min-width: 620px; }
+.storage-table { table-layout: fixed; min-width: 680px; }
 .storage-table th:first-child { width: 58px; }
-.storage-table th:nth-child(2) { width: 40%; text-align: left; }
-.storage-table th:nth-child(n+3) { width: 18%; }
+.storage-table th:nth-child(2) { width: 30%; text-align: left; }
+.storage-table th:nth-child(3), .storage-table th:nth-child(4), .storage-table th:nth-child(5) { width: 15%; }
+.storage-table th:nth-child(6) { width: 12%; }
 .storage-table input[type=checkbox] { width: 16px; height: 16px; accent-color: #526bf0; cursor: pointer; }
 .storage-table .storage-name { text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .storage-table .storage-name strong { color: #405474; }
 .storage-table small { display: block; color: #7b879b; margin-top: 5px; white-space: normal; }
 .storage-table .storage-unmanaged { color: #946722; }
+.storage-table .storage-trimmed { color: #526bf0; }
+.storage-table .storage-actions { text-align: left; }
+.storage-table .storage-actions button { font-size: 12px; padding: 4px 10px; }
+.storage-table .storage-actions .muted { color: #9aa5b8; }
 .storage-note { padding: 16px 20px; border-top: 1px solid #e4eaf3; color: #6f7d92; font-size: 12px; }
 .storage-note details { margin-top: 10px; padding-bottom: 0; }
 .storage-note details p { margin-top: 8px; }

@@ -160,15 +160,18 @@ def verify_skill(root):
         "skills/safe-diagnostics.mjs",
         "skills/hioffice-auth/scripts/hioffice-auth.mjs",
         "skills/joyspace-read-doc/scripts/read_joyspace_doc.js",
+        "skills/joyspace-read-sheet/scripts/read_joyspace_sheet.mjs",
         "skills/markdown-to-joyspace/scripts/import_markdown_doc.js",
         "skills/markdown-to-joyspace/scripts/import_slate_doc.mjs",
         "skills/markdown-to-joyspace/scripts/chart_browser.mjs",
         "skills/joyspace-list/scripts/list_joyspace.mjs",
+        "node_modules/exceljs/package.json",
     )
     if any(not (skill / name).is_file() for name in required):
         raise RuntimeError(f"JoySpace skill resources missing: {skill}")
     for path in skill.rglob("*"):
-        if path.is_symlink():
+        # npm creates symlinks in node_modules/.bin; they are standard and safe.
+        if path.is_symlink() and not path.is_relative_to(skill / "node_modules" / ".bin"):
             raise RuntimeError(f"JoySpace skill resources must not contain symlinks: {path}")
     return skill
 

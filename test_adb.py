@@ -479,6 +479,54 @@ class AdbTests(unittest.TestCase):
             self.assertEqual(error.exception.status, 409)
         self.assertFalse(any("rm -f" in str(c) for c in self.adb.calls))
 
+    @patch("perf_adb.time.sleep")
+    def test_pull_and_delete_archives_without_import_and_deletes_remote(self, _sleep):
+        self.adb.remote_logs.update({"perf.log", "perf.5.log", "notes.txt", "perf.bad.log"})
+        self.adb.props["test"] = "1"
+        self.adb.processes = ["123"]
+        result = self.adb.pull_and_delete("unit")
+        self.assertEqual(set(result["files"]), {"perf.log", "perf.5.log"})
+        self.assertEqual(self.adb.remote_logs, {"notes.txt", "perf.bad.log"})
+        folder = Path(result["archive"])
+        self.assertTrue(folder.is_dir())
+        self.assertEqual((folder / "perf.log").read_bytes(), SAMPLE)
+        self.assertEqual((folder / "perf.5.log").read_bytes(), SAMPLE)
+        self.assertEqual(self.store.sessions(), [])
+        self.assertEqual(self.adb.props["test"], "0")
+        self.assertEqual(self.adb.processes, [])
+        self.assertFalse(self.adb.lock.locked())
+
+    @patch("perf_adb.time.sleep")
+    def test_pull_and_delete_stop_failure_does_not_pull_or_delete(self, _sleep):
+        self.adb.processes = ["123"]
+        self.adb.keep_running = True
+        with self.assertRaises(AdbError) as error:
+            self.adb.pull_and_delete("unit")
+        self.assertEqual(error.exception.status, 409)
+        self.assertFalse(any("head -c" in str(c) for c in self.adb.calls))
+        self.assertFalse(any("rm -f" in str(c) for c in self.adb.calls))
+        self.assertEqual(self.adb.remote_logs, {"perf.log"})
+        self.assertFalse(self.adb.archive.exists())
+        self.assertEqual(self.store.sessions(), [])
+        self.assertFalse(self.adb.lock.locked())
+
+    @patch("perf_adb.time.sleep")
+    def test_pull_and_delete_delete_failure_keeps_local_archive(self, _sleep):
+        for attribute in ("fail_delete", "keep_logs"):
+            with self.subTest(attribute=attribute):
+                setattr(self.adb, attribute, True)
+                before = len(list(self.adb.archive.iterdir())) if self.adb.archive.exists() else 0
+                with self.assertRaisesRegex(AdbError, "日志已拉取到本地") as error:
+                    self.adb.pull_and_delete("unit")
+                self.assertEqual(error.exception.status, 502)
+                archives = sorted(self.adb.archive.iterdir())
+                self.assertEqual(len(archives), before + 1)
+                self.assertEqual((archives[-1] / "perf.log").read_bytes(), SAMPLE)
+                self.assertEqual(self.adb.remote_logs, {"perf.log"})
+                self.assertEqual(self.store.sessions(), [])
+                self.assertFalse(self.adb.lock.locked())
+                setattr(self.adb, attribute, False)
+
     def test_process_batch_requires_exact_executable(self):
         rows = [
             "lrwxrwxrwx 1 root root 0 /proc/12/exe -> /data/local/tmp/sysmonitor_test",
@@ -600,6 +648,27 @@ class AdbTests(unittest.TestCase):
             response = client.post(url, headers=headers, json=body)
             self.assertEqual(response.status_code, 502)
             self.assertIn("可能已部分删除", response.json()["detail"])
+
+    def test_pull_and_delete_api_requires_auth_confirmation_without_import(self):
+        with patch("perf_api.AdbController", return_value=self.adb):
+            app = create_app(Path(self.temp.name) / "pull-delete-api.sqlite3")
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            url = "/api/adb/pull-and-delete"
+            body = {"serial": "unit", "confirm": True}
+            self.assertEqual(client.post(url, json=body).status_code, 403)
+            headers = {"X-Session-Token": client.get("/api/token").json()["token"]}
+            for invalid in ({"serial": "unit"}, dict(body, confirm=False),
+                            dict(body, title="x")):
+                self.assertEqual(client.post(url, headers=headers, json=invalid).status_code, 422)
+            self.assertFalse(any("head -c" in str(c) for c in self.adb.calls))
+            with patch("perf_adb.time.sleep"):
+                response = client.post(url, headers=headers, json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()
+            self.assertEqual(data["files"], ["perf.log"])
+            self.assertTrue(Path(data["archive"]).is_dir())
+            self.assertEqual(self.adb.remote_logs, set())
+            self.assertEqual(len(app.state.store.sessions()), 0)
 
     def test_api_validation_auth_and_import(self):
         with patch("perf_api.AdbController", return_value=self.adb):

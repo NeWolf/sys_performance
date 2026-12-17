@@ -23,10 +23,10 @@ const kdmips = (value: ProcessRow['cpu_p95']) => n(scaleMetric(value, 28.75, 100
 const identity = (row: ProcessRow) => JSON.stringify([row.segment, row.name])
 const pidLabel = (row: ProcessRow) => formatPid(row.pids, row.pid_changes)
 
-export function Processes({ id, segment, onSegment, disabled, members = [], memberSegment, onToggle, segments, visible = true, sourceFormat }: {
+export function Processes({ id, segment, onSegment, disabled, members = [], memberSegment, onToggle, segments, visible = true, sourceFormat, merged }: {
   sourceFormat?: string; id: string; segment: number; onSegment: (value: number) => void; disabled: boolean
   members?: { pid: number; name: string }[]; memberSegment?: number
-  onToggle?: (row: ProcessRow) => void; segments?: Overview['segments']; visible?: boolean
+  onToggle?: (row: ProcessRow) => void; segments?: Overview['segments']; visible?: boolean; merged?: boolean
 }) {
   const [sort, setSort] = useState<Sort>('cpu_avg')
   const [allSegments, setAllSegments] = useState(false)
@@ -92,13 +92,14 @@ export function Processes({ id, segment, onSegment, disabled, members = [], memb
         <button disabled={pagingDisabled || !resource.data || page + 1 >= pageCount} onClick={() => setPage(pageCount - 1)}>末页</button>
       </div></div>
     </section>
-    {active ? <ProcessDetail sourceFormat={sourceFormat} key={identity(active)} id={id} process={active} disabled={disabled} onClose={() => setSelected(null)} />
+    {active ? <ProcessDetail sourceFormat={sourceFormat} key={identity(active)} id={id} process={active} disabled={disabled} onClose={() => setSelected(null)} merged={merged} />
       : <div className="process-empty">{selected ? '已切换时间段，请在排行中重新选择该段进程。' : '选择进程名称，查看 CPU、RSS、周期 I/O 与 dmabuf 细节。'}</div>}
   </>
 }
 
-function ProcessDetail({ id, process, disabled, onClose, sourceFormat }: { sourceFormat?: string; id: string; process: ProcessRow; disabled: boolean; onClose: () => void }) {
+function ProcessDetail({ id, process, disabled, onClose, sourceFormat, merged }: { sourceFormat?: string; id: string; process: ProcessRow; disabled: boolean; onClose: () => void; merged?: boolean }) {
   const [revision, setRevision] = useState(0)
+  const [continuous, setContinuous] = useState(true)
   const filters = { name: process.name }
   const resource = useResource<SeriesData>(seriesPath(id, 'P', process.segment, filters), revision)
   const references = useResource<SeriesData>(`${sessionPath(id)}/process-references?segment=${process.segment}`, revision)
@@ -113,6 +114,7 @@ function ProcessDetail({ id, process, disabled, onClose, sourceFormat }: { sourc
     .map((point) => point.raw_name).filter((name): name is string => typeof name === 'string'))]
   return <section className="process-detail" aria-label="选中进程明细">
     <div className="section-heading"><div><span className="eyebrow">进程深度分析</span><h2 className="wrap-text">{process.name}</h2><p>{pidLabel(process)} · 时间段 {process.segment} · 同名全部 PID 的原始样本统计，不按周期求和。</p><p>变化按相邻有效周期的 PID 集合计算，缺失周期不计变化。{process.concurrent_pids ? '存在并发同名 PID，集合变化不等于重启次数；趋势展示混合样本。' : ''}</p></div><button disabled={disabled} onClick={onClose}>收起明细</button></div>
+    {merged && <label><input type="checkbox" checked={continuous} onChange={(event) => setContinuous(event.target.checked)} />连续模式（合并会话各分段首尾相接展示，段间留隔离间隔）</label>}
     {rawCommands.length > 0 && <details><summary>采集进程原始命令（当前趋势样本内 {rawCommands.length} 种）</summary>
       <p className="muted">保留原始命令及 PID；此处仅列当前趋势样本中的前 20 种命令，不代表整个会话。旧进程组仍保留原始命令的成员范围。</p>
       <ul>{rawCommands.slice(0, 20).map((command) => <li className="wrap-text" key={command}>{command}</li>)}</ul>
@@ -122,12 +124,12 @@ function ProcessDetail({ id, process, disabled, onClose, sourceFormat }: { sourc
     {references.loading && <p role="status">正在读取系统与 IO 合计参照，进程趋势不受影响…</p>}
     {references.error && <p role="alert" className="error">参照读取失败：{references.error} <button disabled={disabled} onClick={() => setRevision((value) => value + 1)}>重试参照</button></p>}
     <div className="chart-grid">
-      <SeriesChart sourceFormat={sourceFormat} title="进程与整机 CPU" unit="%" metrics={cpuMetrics} {...resource} references={cpuReferences} mode={process.concurrent_pids ? 'scatter' : 'line'} note={`默认对比单核 CPU。${referenceData?.cpu_reference_note ?? '整机满载值以参照数据识别结果为准。'}进程使用 cpu1c，缺失不回退。点击图例可隐藏参照。`} />
-      <SeriesChart sourceFormat={sourceFormat} title="进程 RSS 与系统已使用内存" unit="KB" metrics={rssMetrics} {...resource} references={memoryReferences} mode={process.concurrent_pids ? 'scatter' : 'line'} note="系统已使用内存＝总内存−MemAvailable，统一换算容量后与 RSS 对比；缺失不补零。" />
-      <SeriesChart sourceFormat={sourceFormat} title="I/O 周期增量" unit="KB / 周期" metrics={ioMetrics} {...resource} references={ioReferences} mode="scatter" note="原始读写增量，不再次差分；参照按同周期全部已采集 P 进程分别汇总物理读、物理写，不受排行搜索或分页影响。仅汇总有效值，可能不完整；无有效值时断开，零值可能源于权限限制。" />
-      <Trend sourceFormat={sourceFormat} path={seriesPath(id, 'DP', process.segment, filters)} title="进程 dmabuf" unit="KB" metrics={dmaMetrics} mode="scatter" note="仅展示实际记录，不以零补齐缺失周期。" />
+      <SeriesChart sourceFormat={sourceFormat} title="进程与整机 CPU" unit="%" metrics={cpuMetrics} {...resource} references={cpuReferences} mode={process.concurrent_pids ? 'scatter' : 'line'} continuous={continuous} note={`默认对比单核 CPU。${referenceData?.cpu_reference_note ?? '整机满载值以参照数据识别结果为准。'}进程使用 cpu1c，缺失不回退。点击图例可隐藏参照。`} />
+      <SeriesChart sourceFormat={sourceFormat} title="进程 RSS 与系统已使用内存" unit="KB" metrics={rssMetrics} {...resource} references={memoryReferences} mode={process.concurrent_pids ? 'scatter' : 'line'} continuous={continuous} note="系统已使用内存＝总内存−MemAvailable，统一换算容量后与 RSS 对比；缺失不补零。" />
+      <SeriesChart sourceFormat={sourceFormat} title="I/O 周期增量" unit="KB / 周期" metrics={ioMetrics} {...resource} references={ioReferences} mode="scatter" continuous={continuous} note="原始读写增量，不再次差分；参照按同周期全部已采集 P 进程分别汇总物理读、物理写，不受排行搜索或分页影响。仅汇总有效值，可能不完整；无有效值时断开，零值可能源于权限限制。" />
+      <Trend sourceFormat={sourceFormat} path={seriesPath(id, 'DP', process.segment, filters)} title="进程 dmabuf" unit="KB" metrics={dmaMetrics} mode="scatter" continuous={continuous} note="仅展示实际记录，不以零补齐缺失周期。" />
     </div>
-    <StatisticsPanel sourceFormat={sourceFormat} title="选中进程 · P 全字段统计" path={statisticsPath(id, 'P', process.segment, filters)} trendPath={seriesPath(id, 'P', process.segment, filters)} disabled={disabled} />
-    <StatisticsPanel sourceFormat={sourceFormat} title="选中进程 · DP 全字段统计" path={statisticsPath(id, 'DP', process.segment, filters)} trendPath={seriesPath(id, 'DP', process.segment, filters)} disabled={disabled} />
+    <StatisticsPanel sourceFormat={sourceFormat} title="选中进程 · P 全字段统计" path={statisticsPath(id, 'P', process.segment, filters)} trendPath={seriesPath(id, 'P', process.segment, filters)} disabled={disabled} continuous={continuous} />
+    <StatisticsPanel sourceFormat={sourceFormat} title="选中进程 · DP 全字段统计" path={statisticsPath(id, 'DP', process.segment, filters)} trendPath={seriesPath(id, 'DP', process.segment, filters)} disabled={disabled} continuous={continuous} />
   </section>
 }

@@ -9,6 +9,7 @@ type Status = {
   started_at: number | null; observed_at: number | null; ended_at: number | null; elapsed_seconds: number | null
 }
 type PullResult = { id: string; duplicate: boolean; archive: string; files: string[] }
+type PullAndDeleteResult = { archive: string; files: string[] }
 type TopStatus = {
   id: string | null; status: string; running: boolean; stopping: boolean; importing: boolean
   count: number | null; target_count: number | null; interval: number | null; serial: string | null
@@ -174,10 +175,11 @@ export function Devices({ onImported, disabled, view, onAdvanced }: { onImported
     return () => { controller.abort(); window.clearInterval(timer) }
   }, [serial, revision, sysmonitorEnabled])
 
-  async function perform(action: 'status' | 'start' | 'stop' | 'pull' | 'delete-logs') {
+  async function perform(action: 'status' | 'start' | 'stop' | 'pull' | 'pull-and-delete' | 'delete-logs') {
     if (!sysmonitorEnabled || !serial || !connected || locked || running.current) return
     if (action === 'start' && !sysmonitorCanStart) return
     if (action === 'pull' && !guard.confirm('拉取前会先停止尚未结束的采集；成功后将切换会话并放弃未保存配置，是否继续？')) return
+    if (action === 'pull-and-delete' && !window.confirm(`将先安全停止 ${serial} 尚未结束的采集，停止失败则不拉取；停止确认后把车机性能日志拉取保存到本地（不进行分析，避免低配电脑卡顿），再删除车机上的性能日志。本地归档保留，可稍后手动导入分析；车机日志删除后无法恢复。确认继续？`)) return
     if (action === 'start' && !window.confirm(`将在 ${serial} 开始采集；若未部署，将先自动部署采集程序，已部署则直接使用。使用现有 root / su 权限，持久化属性会影响系统 sysmonitor，关闭页面不会停止采集。确认继续？`)) return
     if (action === 'stop' && !window.confirm('将关闭设备共享采集开关，并终止该路径的测试进程。确认停止？')) return
     if (action === 'delete-logs' && !window.confirm(`将永久删除车机 ${serial} 上 /log/sys/perf/ 中的 perf.log 及所有数字编号的轮转日志（如 perf.5.log），无法恢复。若正在采集，会先关闭共享采集开关并停止测试进程，停止失败则不删除。尚未拉取的日志将丢失，请先备份；本地已导入的数据和备份不受影响。确认删除？`)) return
@@ -203,6 +205,10 @@ export function Devices({ onImported, disabled, view, onAdvanced }: { onImported
             if (signal.aborted) return
             setNotice(`${result.duplicate ? '已打开已有会话' : '拉取并分析完成'}；${result.files.length} 个原始文件保存在：${result.archive}`)
             onImported(result.id)
+          } else if (action === 'pull-and-delete') {
+            const result = await api<PullAndDeleteResult>('/api/adb/pull-and-delete', init)
+            if (signal.aborted) return
+            setNotice(`日志已拉取到本地（未分析）；${result.files.length} 个原始文件保存在：${result.archive}。车机性能日志已删除，可稍后从本地归档手动导入分析。`)
           } else {
             const next = await api<Status>(`/api/adb/${action}`, init)
             if (signal.aborted) return
@@ -338,6 +344,7 @@ export function Devices({ onImported, disabled, view, onAdvanced }: { onImported
       <button className="primary" disabled={locked || !sysmonitorCanStart} onClick={() => void perform('start')}>开始采集</button>
       <button disabled={locked || !connected} onClick={() => void perform('stop')}>停止采集</button>
       <button disabled={locked || !connected} onClick={() => void perform('pull')}>拉取日志并分析</button>
+      <button disabled={locked || !connected} onClick={() => void perform('pull-and-delete')}>拉取日志并删除</button>
       <button className="danger" disabled={locked || !connected} onClick={() => void perform('delete-logs')}>删除车机性能日志</button>
     </div>
     <p className="muted">未部署时自动部署，已部署直接开始采集；启用特权功能后每 5 秒自动刷新状态。始终写入文件；不自动提权重启、不自动删除设备日志；手动删除需确认，并先停止采集。采集属性为设备全局属性；异步模式仅对新启动实例保证生效。拉取日志会自动先停止尚未结束的采集，停止失败则不拉取。历史日志会一并拉取，关闭页面或断连不会停止采集。</p>

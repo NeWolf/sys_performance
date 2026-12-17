@@ -38,6 +38,9 @@ export interface SessionStorage {
   cache_bytes: number
   unmanaged_logs: boolean
   estimated: boolean
+  records_trimmed: boolean
+  can_trim: boolean
+  can_reimport: boolean
 }
 export interface StorageUsage {
   database_bytes: number
@@ -66,6 +69,19 @@ export interface StorageReclaimResult {
   after_bytes: number
   reclaimed_bytes: number
   skipped: boolean
+  snapshots_purged?: number | null
+  snapshots_failed?: number | null
+}
+export interface StorageTrimResult {
+  trimmed_ids: string[]
+  missing_ids: string[]
+  warnings: string[]
+  records_removed: number
+}
+export interface StorageReimportResult {
+  id: string
+  reimported: boolean
+  records: number
 }
 export type SessionDeleteResult = StorageDeleteResult & { deleted: boolean }
 
@@ -74,11 +90,11 @@ export function formatBytes(value: number): string {
 }
 
 // 本地维护可能超过普通请求的五分钟时限；由工作区统一串行及保护离页。
-export async function storageMutation<T>(path: string, signal: AbortSignal, sessionIds?: string[]): Promise<T> {
+export async function storageMutation<T>(path: string, signal: AbortSignal, sessionIds?: string[], sessionId?: string): Promise<T> {
   const response = await apiResponse(path, {
     method: 'POST', signal,
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ confirm: true, ...(sessionIds ? { session_ids: sessionIds } : {}) }),
+    body: JSON.stringify({ confirm: true, ...(sessionIds ? { session_ids: sessionIds } : {}), ...(sessionId ? { session_id: sessionId } : {}) }),
   }, null)
   return response.json() as Promise<T>
 }
@@ -224,7 +240,9 @@ export function formatPid(pids: number[], changes: number): string {
 export function formatNumber(value: number | null | undefined, digits = 2): string {
   if (value == null || !Number.isFinite(value)) return '—'
   const rounded = decimalNumber(decimalInteger(value, digits), digits)
-  return rounded == null ? '—' : rounded.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+  if (rounded == null) return '—'
+  if (rounded === 0) return '0'
+  return rounded.toLocaleString('zh-CN', { minimumFractionDigits: digits, maximumFractionDigits: digits })
 }
 
 // 日志时间明确为毫秒，不按数值大小猜测单位。
@@ -257,6 +275,7 @@ export function formatMemory(value: number | null | undefined, source: 'KB' | 'M
   const converted = index >= sourceIndex
     ? scaleMetric(input, 1, 1024 ** (index - sourceIndex))
     : scaleMetric(input, 1024 ** (sourceIndex - index))
+  if (converted === 0) return '0'
   return `${formatNumber(converted)} ${units[index]}`
 }
 

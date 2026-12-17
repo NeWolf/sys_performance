@@ -390,10 +390,12 @@ class NodeRuntimePackagingTests(unittest.TestCase):
                         "skills/safe-diagnostics.mjs",
                         "skills/hioffice-auth/scripts/hioffice-auth.mjs",
                         "skills/joyspace-read-doc/scripts/read_joyspace_doc.js",
+                        "skills/joyspace-read-sheet/scripts/read_joyspace_sheet.mjs",
                         "skills/markdown-to-joyspace/scripts/import_markdown_doc.js",
                         "skills/markdown-to-joyspace/scripts/import_slate_doc.mjs",
                         "skills/markdown-to-joyspace/scripts/chart_browser.mjs",
-                        "skills/joyspace-list/scripts/list_joyspace.mjs")
+                        "skills/joyspace-list/scripts/list_joyspace.mjs",
+                        "node_modules/exceljs/package.json")
             for name in required:
                 target = skill / name
                 target.parent.mkdir(parents=True, exist_ok=True)
