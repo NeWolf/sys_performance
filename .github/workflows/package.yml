@@ -92,6 +92,9 @@ jobs:
           npm --prefix frontend run build
           npm --prefix frontend run lint
 
+      - name: Install JoySpace skill dependencies
+        run: npm --prefix joyspace_assets/joyspace-kit ci
+
       - name: Run backend regression tests
         run: python -m unittest test_perf test_adb test_packaging test_joyspace test_admission test_admission_jobs test_admission_api
 
